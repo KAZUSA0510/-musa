@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0",
+  "decimal_precision": 50,
+  "input": {
+    "encoding": "utf-8-sig",
+    "delimiter": ",",
+    "header_row": 1,
+    "on_row_length_mismatch": "error"
+  },
+  "unmapped_columns": "error",
+  "columns": [
+    {
+      "source": "sample_id",
+      "target": "sample_id",
+      "type": "string",
+      "required": true,
+      "normalize": {
+        "trim": true
+      },
+      "rule_id": "synthetic-dictionary-sample-id",
+      "evidence": [
+        "synthetic data dictionary: sample_id"
+      ]
+    },
+    {
+      "source": "mean_ug_ml",
+      "target": "mean_mg_L",
+      "type": "decimal",
+      "missing_tokens": {
+        "-999": "not_detected"
+      },
+      "unit": {
+        "source": "ug/mL",
+        "target": "mg/L",
+        "factor": "1",
+        "offset": "0"
+      },
+      "valid_range": {
+        "min": "0",
+        "min_inclusive": true,
+        "action": "flag",
+        "reason": "Synthetic rule: negative aggregate means are flagged, not deleted"
+      },
+      "on_parse_error": "null",
+      "rule_id": "synthetic-workorder-mean",
+      "evidence": [
+        "synthetic data dictionary: mean_ug_ml",
+        "synthetic workorder: item 1"
+      ]
+    }
+  ],
+  "duplicate_policy": {
+    "keys": [
+      "sample_id"
+    ],
+    "action": "flag"
+  },
+  "uncertainties": [
+    "Synthetic interface demonstration only; no scientific interpretation is intended."
+  ]
+}
