@@ -1,0 +1,18 @@
+{
+  "case_id":"demo","template":"template.pptx","expected_count":2,"seconds":60,
+  "audience":"Methods group","styles":{"body":{"pt":20},"folio":{"pt":12,"align":"r"}},
+  "pages":[
+    {"layout":1,"seconds":15,"claim":"A paired timing exercise","items":[
+      {"idx":0,"role":"cover","text":"A paired timing exercise"},
+      {"idx":1,"role":"subtitle","text":"One input, two runs"}],
+     "notes":"What can one pair tell us about runtime?","evidence":[{"source":"source.txt","locator":"Methods","quote":"One paired run on the same input."}],"uncertainty":"Illustrative data only."},
+    {"layout":4,"seconds":45,"claim":"The new run took 6 s less on this input","items":[
+      {"idx":0,"role":"title","text":"The new run took 6 s less"},
+      {"idx":1,"role":"data","box":[6,34,41,29],"table":[["Table 1","Time (s)"],["Old","30"],["New","24"]],"pt":16},
+      {"idx":2,"role":"body","text":"Both runs used the same input.\nOne pair cannot establish repeatability."},
+      {"role":"folio","idx":12}],
+     "notes":"Table 1 reports elapsed time. Repeat the paired comparison before generalizing.",
+     "evidence":[{"source":"source.txt","locator":"Table 1","quote":"Old 30 s. New 24 s.","calculation":"30 s − 24 s = 6 s"},{"source":"source.txt","locator":"Limitations","quote":"A single pair cannot establish repeatability."}],
+     "uncertainty":"One pair, no estimate of variance."}
+  ]
+}
