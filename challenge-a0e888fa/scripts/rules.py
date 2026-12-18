@@ -9,8 +9,9 @@ SUP = str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789")
 SUB = str.maketrans("０１２３４５６７８９＋－−．，％＜＞＝", "0123456789+--.,%<>=")
 BASE = "basis id key cells metrics normalize aliases missing missing_keys resolve priority encoding delimiter selection".split()
 METRIC = ("basis kind unit units min max gt lt warn_min warn_max integer decimal thousands "
-          "missing numeric_missing embedded values formats recode").split()
+          "missing numeric_missing embedded values formats recode strip_format").split()
 CELL = "value metric metric_col unit unit_col".split()
+FORMAT_MARKS={"U+200B":"\u200b","U+FEFF":"\ufeff","U+2060":"\u2060"}
 
 
 def require(ok, message):
@@ -64,7 +65,12 @@ def validate(c, columns):
     key = c["key"]
     require(isinstance(key, list) and len(set(key)) == len(key) and "@metric" not in key, "bad key")
     require(c["cells"] and c["metrics"], "no cells or metric rules")
-    require(isinstance(c.get("missing_keys", []), list), "missing_keys must be a list")
+    absent=c.get("missing_keys",[])
+    if isinstance(absent,dict):
+        check_fields(absent,key+["@metric"],"missing_keys")
+    for markers in (absent.values() if isinstance(absent,dict) else [absent]):
+        require(isinstance(markers,list) and all(isinstance(v,str) for v in markers),
+                "missing_keys must be a list or map fields to lists")
     require(c.get("resolve", "hold") in ("hold", "unique_valid"), "unknown conflict policy")
     used = set(key)
     if "id" in c:
@@ -86,7 +92,7 @@ def validate(c, columns):
         require(("unit" in cell) != ("unit_col" in cell), "supply unit or unit_col")
         if "metric" in cell:
             require(norm(cell["metric"], "@metric", c) in c["metrics"], "undefined fixed metric")
-            require(norm(cell["metric"], "@metric", c) not in c.get("missing_keys",[]), "fixed metric marked missing")
+            require(not absent_key(cell["metric"], "@metric", c), "fixed metric marked missing")
         used.add(cell["value"])
         used.update(cell[f] for f in ("metric_col", "unit_col") if f in cell)
     require(used <= set(columns), f"missing columns: {sorted(used - set(columns))}")
@@ -109,7 +115,15 @@ def validate(c, columns):
             check_fields(m, "basis kind unit units values formats missing recode".split(), name)
             require(all(pair == (1, 0) for pair in unit_map(m).values()), "non-numeric scaling")
         else:
-            require(isinstance(m.get("integer", False), bool) and isinstance(m.get("embedded", False), bool), "use booleans")
+            require(isinstance(m.get("integer",False),bool),"integer must be boolean")
+            suffixes=m.get("embedded",False)
+            require(isinstance(suffixes,bool) or
+                    (isinstance(suffixes,list) and all(isinstance(v,str) and usym(v) and usym(v) in unit_map(m)
+                                                       for v in suffixes)), "embedded must be boolean or list authorized unit suffixes")
+            marks=m.get("strip_format",False)
+            require(isinstance(marks,bool) or
+                    (isinstance(marks,list) and all(isinstance(k,str) and k in FORMAT_MARKS for k in marks)),
+                    "strip_format: boolean or a list drawn from U+200B, U+FEFF, U+2060")
             require(m.get("decimal", ".") in (".", ",") and m.get("thousands") in (None, ".", ",", " ", "'") and m.get("decimal", ".") != m.get("thousands"), f"bad separators for {name}")
             unit_map(m)
             seen = {}
@@ -147,6 +161,18 @@ def norm(s, field, c):
     return c.get("aliases", {}).get(field, {}).get(s, s) if s.strip() else ""
 
 
+def absent_key(raw, field, c):
+    """Markers obey exactly the same field-specific normalization as the keys."""
+    if not raw.strip():
+        return True
+    value = norm(raw,field,c)
+    markers=c.get("missing_keys",[])
+    if isinstance(markers,dict):
+        markers=markers.get(field,[])
+    return not value.strip() or any(raw.strip()==marker or value==norm(marker,field,c)
+                                  for marker in markers)
+
+
 def parse_number(s, m):
     s = s.translate(SUB).replace("\u00a0", " ").replace("\u202f", " ")
     s = re.sub(r"\s*[×xX·]\s*10\s*([⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+)$", lambda a: "e"+a[1].translate(SUP), s)
@@ -170,13 +196,29 @@ def token_type(s, m, c):
         return mapping[s.translate(SUB)]
     if not s:
         return "blank"
+    if m.get("numeric_missing"):
+        try:
+            value = parse_number(s,m)
+        except ValueError:
+            return None
+        for token, label in m["numeric_missing"].items():
+            if decimal(token)==value:
+                return label
     return None
+
+
+def convert(n, a, b):
+    with localcontext() as ctx:
+        ctx.prec = 4600
+        ctx.traps[Inexact] = True
+        return n * a + b
 
 
 def evaluate(raw, unit, m, c):
     """Preserve parser/QC and duplicate decisions on independent axes."""
     x = dict(state="invalid", reason="", parsed="", effective_unit=unit,
-             scale="", offset="", candidate="", target_unit="", flags=[], actions=[])
+             scale="", offset="", candidate="", target_unit="", bound="", comparator="", bound_unit="",
+             flags=[], actions=[])
     def stop(state, reason):
         x.update(state=state, reason=reason)
         return x
@@ -189,24 +231,42 @@ def evaluate(raw, unit, m, c):
         x["actions"].append("trim_or_nfc")
     typ = token_type(s, m, c)
     kind = m.get("kind", "number")
+    if kind=="number" and m.get("strip_format",False):
+        marks=m["strip_format"]
+        invisible = dict.fromkeys(ord(FORMAT_MARKS[k]) for k in (FORMAT_MARKS if marks is True else marks))
+        clean_s, clean_u = s.translate(invisible).strip(), u.translate(invisible).strip()
+        if (clean_s,clean_u)!=(s,u):
+            x["actions"].append("strip_format")
+            s,u = clean_s, clean_u
+        typ = typ or token_type(s, m, c)
+    if not typ and kind == "number" and m.get("embedded", False):
+        for suffix in sorted((a for a in rules if a), key=lambda v:(-len(v),v)):
+            if usym(s).endswith(suffix):
+                # A dimensionless unit "1" must never eat the last digit of a number.
+                # Require a separate unit column for numeric or sign-only symbols.
+                if re.fullmatch(r"[0-9.+,−\-]+",suffix.translate(SUB)):
+                    continue
+                num = s[:-len(suffix)].strip()
+                if m["embedded"] is not True and suffix not in {usym(v) for v in m["embedded"]}:
+                    return stop("review","unapproved_suffix")
+                if not num:
+                    return stop("invalid","unit_without_value")
+                if u and u != suffix and (u not in rules or rules[u]!=rules[suffix]):
+                    return stop("review", "unit_disagreement")
+                s, u = num, suffix
+                x["actions"].append("split_unit")
+                typ = token_type(s, m, c)
+                break
     if not typ and s in m.get("recode", {}):
         s = m["recode"][s]
         x["actions"].append("dictionary_recode")
         typ = token_type(s, m, c)
-    if not typ and kind == "number" and m.get("embedded", False):
-        for suffix in sorted((a for a in set(m.get("units", {})) | {m["unit"]} if a), key=len, reverse=True):
-            if usym(s).endswith(usym(suffix)):
-                num = s[:-len(suffix)].strip()
-                if u and u != usym(suffix):
-                    return stop("review", "unit_disagreement")
-                s, u = num, usym(suffix)
-                x["actions"].append("split_unit")
-                typ = token_type(s, m, c)
-                break
     x["effective_unit"] = u
     if u not in rules:
         x["flags"].append("unknown_unit" if u else "absent_unit")
     if typ:
+        if unit != m["unit"]:
+            x["actions"].append("unit_label_only" if u in rules else "unit_check")
         return stop("missing", typ)
     if u != unit or u != m["unit"]:
         x["actions"].append("unit_mapping" if u in rules else "unit_check")
@@ -218,6 +278,9 @@ def evaluate(raw, unit, m, c):
     elif kind == "date":
         dates = set()
         for fmt in m["formats"]:
+            parts=fmt.replace("%%","")
+            if not (re.search(r"%[Yy]",parts) and "%d" in parts and re.search(r"%[mbB]",parts)):
+                continue
             try:
                 d = datetime.strptime(s, fmt)
                 dates.add(d.isoformat() if re.search(r"%[HIMSpfzX]", fmt) else d.date().isoformat())
@@ -235,18 +298,20 @@ def evaluate(raw, unit, m, c):
             return stop("invalid", "not_numeric")
         x["parsed"] = str(n)
         if match:
-            return stop("censored", match[1] + str(n))
-        for token, label in m.get("numeric_missing", {}).items():
-            if decimal(token) == n:
-                return stop("missing", label)
+            if u not in rules:
+                return stop("censored", "limit_unit_unresolved")
+            a,b = rules[u]
+            op = match[1] if a>0 else match[1].translate(str.maketrans("<>≤≥","><≥≤"))
+            bound=format(convert(n,a,b),"f")
+            x.update(scale=str(a),offset=str(b),comparator=op,bound=bound,bound_unit=m["unit"])
+            if (a,b)!=(1,0):
+                x["actions"].append("convert_bound")
+            return stop("censored",op+bound)
         if u not in rules:
             return stop("review", x["flags"][0])
         a, b = rules[u]
         x.update(scale=str(a), offset=str(b))
-        with localcontext() as ctx:
-            ctx.prec = 4600
-            ctx.traps[Inexact] = True
-            y = n * a + b
+        y = convert(n,a,b)
         if (a,b) != (1,0):
             x["actions"].append("convert")
         val = format(y, "f")
@@ -272,6 +337,9 @@ def value_signature(r,c):
     m = c["metrics"].get(r["metric"], {})
     if r["state"] == "valid":
         return ("valid", D(v) if m.get("kind", "number") == "number" else v, r["target_unit"])
+    if r["state"]=="censored" and r["bound"]:
+        op={"<=":"≤",">=":"≥"}.get(r["comparator"],r["comparator"])
+        return ("censored",op,D(r["bound"]),r["bound_unit"])
     return (r["state"], r["reason"], r["raw_value"], r["raw_unit"])
 
 

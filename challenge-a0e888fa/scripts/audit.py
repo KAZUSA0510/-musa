@@ -8,13 +8,14 @@ import os
 import shutil
 import sys
 import tempfile
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from rules import classify, evaluate, norm, require, validate, value_signature
+from rules import absent_key, classify, evaluate, norm, require, validate, value_signature
 
-VERSION = "1.0.0"
-SCRIPTS = ["audit.py", "rules.py", "verify.py"]
+VERSION = "2.0.1"
+SCRIPTS = ["audit.py", "rules.py", "verify.py", "delivery.py"]
 BASE = Path(__file__).resolve().parent
 
 
@@ -62,13 +63,50 @@ def table(b, encoding="utf-8-sig", delim=None):
     return names, records, delim
 
 
-def inspect(b, enc, delim):
+def signals(raw):
+    """Flag lexical evidence without deciding what a token means."""
+    result=[]
+    if raw and raw!=raw.strip():
+        result.append("outer_space")
+    if any(unicodedata.category(ch)=="Cf" for ch in raw):
+        result.append("invisible")
+    if any(ch in raw for ch in "\u00a0\u202f\u3000"):
+        result.append("special_space")
+    if any(ch in raw for ch in "−－＋．，％０１２３４５６７８９×⁻"):
+        result.append("numeric_variant")
+    if any(t in raw for t in ("Â","Ã","â€","Î¼","ï»¿","锟斤")):
+        result.append("possible_mojibake")
+    if raw.strip().startswith(("<",">","≤","≥","＜","＞")):
+        result.append("inequality")
+    return result
+
+
+def inspect(b, enc, delim, inventory=None):
     cols, records, sep = table(b, enc, delim)
+    items=[]
     def profile(col):
         count = Counter(r[col] for r in records)
+        first={}
+        for i,r in enumerate(records,1):
+            first.setdefault(r[col],i)
+        examples=[]
+        flagged=0
+        for raw,n in count.items():
+            flags=signals(raw)
+            if flags:
+                flagged+=n
+                if len(examples)<3:
+                    examples.append([first[raw],ascii(raw[:60]),n,flags])
+            if inventory is not None:
+                items.append(dict(field=col,raw=raw,escaped=ascii(raw),count=n,first_record=first[raw],signals=flags))
         return {"field":col, "distinct":len(count), "blank":sum(n for k,n in count.items() if not k.strip()),
+                "signals":flagged,"inspect":examples,
                 "top":[[v[:100],n] for v,n in count.most_common(5)]}
-    return dict(sha256=digest(b), encoding=enc, delimiter=sep, rows=len(records), columns=[profile(x) for x in cols])
+    result=dict(sha256=digest(b), encoding=enc, delimiter=sep, rows=len(records), columns=[profile(x) for x in cols])
+    if inventory is not None:
+        require(not inventory.exists(), "choose a new inventory path")
+        write_csv(inventory,items)
+    return result
 
 
 def write_csv(path, rows, columns=None):
@@ -82,7 +120,6 @@ def write_csv(path, rows, columns=None):
 
 def build(data, c):
     groups, ledger = defaultdict(list), []
-    absent = set(c.get("missing_keys", []))
     for i, row in enumerate(data, 1):
         rawkey = {k:row[k] for k in c["key"]}
         key = {k:norm(v,k,c) for k,v in rawkey.items()}
@@ -92,7 +129,7 @@ def build(data, c):
             unit = row[cell["unit_col"]] if "unit_col" in cell else cell["unit"]
             metric = norm(rawmetric, "@metric", c)
             m = c["metrics"].get(metric)
-            invalid_key = any(not v.strip() or v.strip() in absent or key[k] in absent for k,v in rawkey.items()) or not metric.strip() or metric in absent
+            invalid_key = any(absent_key(v,k,c) for k,v in rawkey.items()) or absent_key(rawmetric,"@metric",c)
             r = dict(ref=f"r{i}:{field}", record=i, source_id=row[c["id"]] if "id" in c else str(i),
                      field=field, raw_key=js(rawkey), key=js(key), raw_metric=rawmetric, metric=metric,
                      raw_value=row[field], raw_unit=unit, priority=row[c["priority"]["field"]] if "priority" in c else "",
@@ -135,9 +172,25 @@ def build(data, c):
             if disposition == "keep":
                 clean.append({**{"key."+k:v for k,v in json.loads(r["key"]).items()},
                               "metric":r["metric"], "value":r["clean_value"], "unit":r["target_unit"],
+                              "comparator":r["comparator"],"bound":r["bound"],"bound_unit":r["bound_unit"],
                               "state":r["state"], "reason":r["reason"], "flags":r["flags"],
                               "usable":r["usable"], "group":group, "ref":r["ref"], "source_id":r["source_id"]})
     return ledger, clean, duplicates, row_groups
+
+
+def change_rows(ledger):
+    """One event per materially changed or excluded source cell."""
+    for r in ledger:
+        keep=r["disposition"]=="keep"
+        if (keep and not r["actions"] and r["raw_value"]==r["clean_value"]
+                and r["raw_unit"]==r["target_unit"] and not r["comparator"]):
+            continue
+        old=dict(key=json.loads(r["raw_key"]),metric=r["raw_metric"],value=r["raw_value"],unit=r["raw_unit"])
+        new=dict(key=json.loads(r["key"]),metric=r["metric"],value=r["clean_value"],unit=r["target_unit"],
+                 comparator=r["comparator"],bound=r["bound"],bound_unit=r["bound_unit"]) if keep else None
+        yield dict(ref=r["ref"],source_id=r["source_id"],field=r["field"],before=js(old),after=js(new),
+                   steps=js(r["actions"]),state=r["state"],reason=r["reason"],flags=js(r["flags"]),
+                   disposition=r["disposition"],decision=r["decision"],selected=r["selected"],basis=r["basis"])
 
 
 def summary(ledger, nrows):
@@ -148,13 +201,16 @@ def summary(ledger, nrows):
             return dict(sorted(Counter(v for r in rows for v in r[k]).items()))
         kept = [r for r in rows if r["disposition"] == "keep"]
         missing = sum(r["state"] == "missing" for r in rows)
+        post = sum(r["state"]=="missing" for r in kept)
         return dict(cells=len(rows), states=tally("state"), reasons=tally("reason"),
                     flags=flat("flags"), actions=flat("actions"), missing_rate=missing/len(rows),
                     duplicate_groups=len({r["group"] for r in rows if r["group_size"]>1}),
                     conflict_groups=len({r["group"] for r in rows if r["mode"]=="conflict"}),
                     unresolved_groups=len({r["group"] for r in rows if r["decision"]=="unresolved_conflict"}),
                     disposition=tally("disposition"), clean_rows=len(kept), usable=sum(r["usable"] for r in kept),
-                    clean_missing=sum(r["state"]=="missing" for r in kept),
+                    clean_missing=post,clean_missing_rate=post/len(kept) if kept else None,
+                    post_states=dict(sorted(Counter(r["state"] for r in kept).items())),
+                    reassigned_or_removed=len(rows)-len(kept),
                     clean_blank=sum(not r["usable"] for r in kept),
                     attention=sum(needs_attention(r) for r in rows))
     def grouped(k):
@@ -169,16 +225,67 @@ def needs_attention(r):
     return bool(r["flags"] or r["state"] != "valid" or r["mode"] in ("conflict","unkeyed"))
 
 
+def source_columns(data,c):
+    """Distinguish physical blanks in every input column from dictionary missingness."""
+    roles=defaultdict(set)
+    for k in c["key"]:
+        roles[k].add("key")
+    if "id" in c:
+        roles[c["id"]].add("source_id")
+    if "priority" in c:
+        roles[c["priority"]["field"]].add("priority")
+    for cell in c["cells"]:
+        for item,role in [("value","value"),("metric_col","metric"),("unit_col","unit")]:
+            if item in cell:
+                roles[cell[item]].add(role)
+    result={}
+    for name in data[0]:
+        blanks=[i for i,r in enumerate(data,1) if not r[name].strip()]
+        result[name]=dict(roles=sorted(roles[name]) or ["context"],distinct=len({r[name] for r in data}),
+                          blank=len(blanks),blank_rate=len(blanks)/len(data),first_blank_records=blanks[:3])
+    return result
+
+
+def decision_index(ledger):
+    """Index evidence by event. Keep overlapping issue counts separate from row totals."""
+    events={}
+    for r in ledger:
+        labels=[]
+        if r["state"]!="valid":
+            detail=r["comparator"] or r["reason"]
+            labels.append(("state",r["state"]+"/"+detail))
+        labels.extend(("flag",k) for k in r["flags"])
+        if r["mode"]!="single":
+            labels.append(("selection",r["mode"]+"/"+r["decision"]))
+        for action in r["actions"]:
+            if action in ("convert","convert_bound"):
+                action+=f" {r['effective_unit']} → {r['target_unit']} (×{r['scale']}, offset {r['offset']})"
+            labels.append(("action",action))
+        for channel,label in labels:
+            k=(r["metric"],r["field"],channel,label)
+            if k not in events:
+                events[k]=dict(metric=k[0],field=k[1],channel=channel,event=label,
+                               cells=0,kept=0,usable=0,examples=[],basis=r["basis"])
+            item=events[k]
+            item["cells"]+=1
+            item["kept"]+=int(r["disposition"]=="keep")
+            item["usable"]+=r["usable"]
+            if len(item["examples"])<3:
+                item["examples"].append(dict(ref=r["ref"],source_id=r["source_id"]))
+    return list(events.values())
+
+
 def write_wide(path,ledger,c):
     rows={}
     fields=["record","source_id"]+["key."+k for k in c["key"]]
     for cell in c["cells"]:
-        fields.extend(prefix+"."+cell["value"] for prefix in ("value","unit","state","reason","flags","usable"))
+        fields.extend(prefix+"."+cell["value"] for prefix in ("value","unit","comparator","bound","bound_unit","state","reason","flags","usable"))
     for r in ledger:
         if r["disposition"]=="keep":
             row=rows.setdefault(r["record"],dict(record=r["record"],source_id=r["source_id"],
                 **{"key."+k:v for k,v in json.loads(r["key"]).items()}))
             for prefix,k in (("value","clean_value"),("unit","target_unit"),("state","state"),
+                             ("comparator","comparator"),("bound","bound"),("bound_unit","bound_unit"),
                              ("reason","reason"),("flags","flags"),("usable","usable")):
                 row[prefix+"."+r["field"]]=r[k]
     write_csv(path,list(rows.values()),fields)
@@ -204,6 +311,31 @@ def report(q, basis):
     if "row_selection" in q:
         g=q["row_selection"]
         lines.extend(["", f"整行选优共保留 {g['kept']} 条原记录，搁置 {g['held']} 条，被替代 {g['superseded']} 条。按行键计重复 {g['duplicates']} 组，冲突 {g['conflicts']} 组，其中已裁定 {g['conflicts']-g['unresolved']} 组，未裁定 {g['unresolved']} 组。上表按指标格分组计入整行决定，差异列见 row_groups.csv。"])
+    lines.extend(["","## 保留后的质量与变更","",
+                  f"变化或被排除的值单元共 {q['change_cells']} 个，涉及原记录 {q['change_records']} 条。changes.csv 每格至多一条，多个动作不重复计数。未变值的软告警另见 issues.csv。",
+                  "保留后缺失率只计 missing，分母为保留格。空值还包括删失、无效、待判。界限换算不计入测量值换算。","",
+                  "|指标|保留格|缺失|缺失率|删失|无效|待判|空值合计|可用|界限换算（原格）|",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
+    for k,v in q["by_metric"].items():
+        s=v["post_states"]
+        rate=f"{v['clean_missing_rate']:.2%}" if v["clean_rows"] else "无分母"
+        row=[quote(k),v["clean_rows"],v["clean_missing"],rate,s.get("censored",0),s.get("invalid",0),
+             s.get("review",0),v["clean_blank"],v["usable"],v["actions"].get("convert_bound",0)]
+        lines.append("|"+"|".join(map(str,row))+"|")
+    lines.extend(["","## 输入列检查","",
+                  "按原始记录计数。空白只指空串或全空格。缺失码按指标在上表另计。context 表示该列只保留在源快照中，请核对是否应作为分组键或输出列。",
+                  "","|列名|角色|原始不同值|空白数|空白率|空白记录号示例|","|---|---|---:|---:|---:|---|"])
+    for name,v in q["source_columns"].items():
+        lines.append("|"+"|".join([quote(name),", ".join(v["roles"]),str(v["distinct"]),str(v["blank"]),
+                                  f"{v['blank_rate']:.2%}",", ".join(map(str,v["first_blank_records"])) or "—"])+"|")
+    if q["decision_index"]:
+        lines.extend(["","## 按规则回查","",
+                      "下列各项可重叠。selection 按组内值格计数，组数见前表。每项列前 3 个来源 ID 和格号，完整去向以 ledger.csv 为准。",
+                      "","|指标与值列|类别|事件|涉及格|保留格|可用格|ID / 格号示例|","|---|---|---|---:|---:|---:|---|"])
+        for item in q["decision_index"]:
+            refs=", ".join(str(e["source_id"])+" / "+e["ref"] for e in item["examples"])
+            cols=[item["metric"]+" · "+item["field"],item["channel"],item["event"],item["cells"],item["kept"],item["usable"],refs]
+            lines.append("|"+"|".join(map(quote,cols))+"|")
     lines.extend(["","仅 usable=1 可进入相应指标的下游处理。其余请看 issues.csv 和 groups.csv。按 ref 可查 ledger.csv 中的原值与规则，再按 record 回查原始快照的逻辑记录。未对汇总值作插补、总体推断或跨指标合并。",""])
     return "\n".join(lines)
 
@@ -217,6 +349,8 @@ def emit(src, spec, out):
     validate(c,names)
     ledger, clean, dup, row_groups = build(data,c)
     quality = summary(ledger,len(data))
+    quality["source_columns"]=source_columns(data,c)
+    quality["decision_index"]=decision_index(ledger)
     if row_groups:
         kept=sum(bool(r["selected_record"]) for r in row_groups)
         held=sum(len(r["records"]) for r in row_groups if not r["selected_record"])
@@ -232,12 +366,16 @@ def emit(src, spec, out):
         for f in SCRIPTS:
             shutil.copyfile(BASE/f,stage/f)
         write_csv(stage/"ledger.csv",ledger)
+        changes=list(change_rows(ledger))
+        quality.update(change_cells=len(changes),change_records=len({x["ref"].split(":",1)[0] for x in changes}))
+        write_csv(stage/"changes.csv",changes,"ref source_id field before after steps state reason flags disposition decision selected basis".split())
+        del changes
         if row_groups:
             write_csv(stage/"row_groups.csv",row_groups)
             write_wide(stage/"wide.csv",ledger,c)
         write_csv(stage/"issues.csv",[r for r in ledger if needs_attention(r)], list(ledger[0]))
         write_csv(stage/"groups.csv",dup,["group","key","metric","mode","members","selected","decision"])
-        write_csv(stage/"clean.csv",clean,["key."+k for k in c["key"]]+["metric","value","unit","state","reason","flags","usable","group","ref","source_id"])
+        write_csv(stage/"clean.csv",clean,["key."+k for k in c["key"]]+["metric","value","unit","comparator","bound","bound_unit","state","reason","flags","usable","group","ref","source_id"])
         save(stage/"quality.json",quality)
         (stage/"report.md").write_bytes(report(quality,c["basis"]).encode())
         a=quality["all_cells"]
@@ -261,12 +399,13 @@ def main():
     p.add_argument("input",type=Path)
     p.add_argument("--encoding",default="utf-8-sig")
     p.add_argument("--delimiter")
+    p.add_argument("--inventory",type=Path,help="Write every field/token/count and example location to a new CSV")
     p = sub.add_parser("run")
     for arg in ("input","rules","out"):
         p.add_argument(arg,type=Path)
     a=parser.parse_args()
     if a.mode == "inspect":
-        print(js(inspect(a.input.read_bytes(),a.encoding,a.delimiter)))
+        print(js(inspect(a.input.read_bytes(),a.encoding,a.delimiter,a.inventory)))
     else:
         print(js(emit(a.input,a.rules,a.out)))
 

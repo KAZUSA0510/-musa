@@ -43,3 +43,32 @@ changed = [r for r in rows if json.loads(r["actions"]) or
 3. 重新读回每个最终文件，断言原始 ID 覆盖、有效键唯一、规则引用可解、行列数和分类合计一致、合同每个路径存在。JSON 使用 `allow_nan=False`。比较重跑后的有序数据和内容哈希，时间与运行路径分开记录。
 4. 若要求可视化，问题率用标明分母的点图或条形图，单位映射前后只在共同尺度比较，规则分布标出边界和排除数。附图源数据与代码。说明分析单位、独立性是否可判和不确定性。若不要求图，优先准确清洗与质量核对。
 5. 文件损坏、权限不足、查询失败要附失败原因、影响范围和已保存结果。面向空表、全列缺失、字典缺席、未识别单位分别说明无记录、无有效值或无法判断。修正后在新目录重跑，不能沿用旧输出冒充本次结果。
+
+## 对照最终交付物
+
+[checks 示例](../examples/checks.json) 假定示例合同中 `files` 是相对文件名列表，`stats` 含 `retained`、`usable`、`missing` 三个整数。正式运行只采用真实字段名，不能照抄示例结果。检查配置仅在工作目录使用。
+
+- `paths` 为 result 的 JSON 指针列表，如 `["/files/0/path","/report"]`。每个指针应指向一个文件名或一组文件名。可另用 `files` 声明工单固定路径。检查文件必须位于结果目录内、存在且不为空，返回 SHA-256。
+- `tables` 每项的 `file` 相对于结果目录。`columns` 为必需列，`key` 为非空唯一联合键，例如 `["table","day","group","metric"]`。没有唯一键时省略此项。支持 `encoding`、`delimiter`，默认 UTF-8-sig 和逗号。
+- `counts` 把结果中的整数指针与最终 CSV 的筛选条件对应。`{}` 统计全部行，`{"usable":"1","metric":"load"}` 统计同时匹配两列的行。筛选值为原 CSV 字符串。比例、非精确容差、跨表运算及派生列另由适配代码核对。
+- `verify.py CASE RESULT` 支持字段名列表、字段说明映射、required_fields、常见 JSON Schema 的 properties、required、type、items、enum、const、数值范围、长度、additionalProperties。显式声明的必需字段严格检查。可选字段缺省会提示。按题面核对每个需交字段，即使声明中没有 required。它只实现部分约束，不解析自然语言语义。对 manual_review 中的条目、输出文件内容和合同的条件分支逐项检查。
+
+## 按键复核交付表
+
+当工单要求筛行、改名或调序时，下面的合成例子把 `clean.csv` 中的可用行投影为四列。配置中的 `key` 使用交付列名。按实际工单改写文件、键和映射。
+
+```json
+{"tables":[{"file":"final.csv","key":["ID","metric"],
+ "match":{"source":"clean.csv","where":{"usable":"1"},
+          "map":{"ID":"source_id","metric":"metric","reading":"value","u":"unit"},
+          "decimal":["reading"]}}]}
+```
+
+```sh
+python3 "$S/scripts/verify.py" /input/case.json "$O/result.json" --checks "$W/checks.json" --audit "$W/audit-1"
+```
+
+1. 先复算审计目录。`source` 默认 `clean.csv`，也可选择 ledger、changes、issues、groups、row_groups 或 wide 的 CSV 文件。`where` 在源表上按原文等值筛选，多个条件须同时满足。省略则选全部。
+2. `map` 从交付列指向源列，省略时按全部交付列同名匹配。两边的键必须非空且唯一。按键比对完整集合与逐列内容，顺序不限。键不唯一时应补入原格号或真实联合键。若工单指定顺序，单独检查。
+3. 默认逐字符相同。仅 `decimal` 列允许 0 与 0.00 等数值等价写法。空值始终区别于零，键保留前导零。按合同另验舍入、有效位和日期格式。
+4. 对 `unchecked_columns` 列出的未映射列和多行汇总，写独立断言。派生统计先用 `counts` 从落盘文件核对计数，再复算分母、比例和分类。`match` 与 `--audit` 配套使用，只有文件和计数检查时省略两者。

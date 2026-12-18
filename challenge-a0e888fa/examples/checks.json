@@ -1,0 +1,15 @@
+{
+  "paths": ["/files"],
+  "tables": [
+    {
+      "file": "clean.csv",
+      "columns": ["ref", "source_id", "metric", "value", "state", "usable"],
+      "key": ["ref"],
+      "counts": {
+        "/stats/retained": {},
+        "/stats/usable": {"usable": "1"},
+        "/stats/missing": {"state": "missing"}
+      }
+    }
+  ]
+}
