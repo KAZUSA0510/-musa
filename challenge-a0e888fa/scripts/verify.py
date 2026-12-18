@@ -1,0 +1,194 @@
+"""Read artifacts back from disk, check source coverage, values and totals."""
+import argparse
+import csv
+import hashlib
+import json
+import math
+import sys
+from collections import Counter, defaultdict
+from fractions import Fraction
+from pathlib import Path
+
+
+def check(condition, where):
+    if not condition:
+        raise ValueError("verification failed: " + str(where))
+
+
+def read_json(path, exact=False):
+    def obj(items):
+        d=dict(items)
+        check(len(d)==len(items), f"duplicate JSON key in {path}")
+        return d
+    def num(v):
+        n=float(v)
+        check(math.isfinite(n), "nonfinite JSON")
+        return n
+    return json.loads(path.read_text(encoding="utf-8-sig"),object_pairs_hook=obj,
+                      parse_float=str if exact else num,parse_constant=num)
+
+
+def verify(root):
+    def get(name):
+        with (root/name).open(encoding="utf-8",newline="") as f:
+            return list(csv.DictReader(f,strict=True))
+    meta=read_json(root/"manifest.json")
+    conf=read_json(root/"rules.json",exact=True)
+    files=set("source.csv rules.json ledger.csv clean.csv issues.csv groups.csv quality.json report.md audit.py rules.py verify.py".split())
+    if conf.get("selection")=="row":
+        files.update(["row_groups.csv","wide.csv"])
+    check(files==set(meta["sha256"]), "manifest coverage")
+    for f in files:
+        check(hashlib.sha256((root/f).read_bytes()).hexdigest()==meta["sha256"][f],f+" digest")
+    with (root/"source.csv").open(encoding=meta["encoding"],newline="") as f:
+        data=list(csv.DictReader(f,delimiter=meta["delimiter"],strict=True))
+    ledger=get("ledger.csv")
+    clean=get("clean.csv")
+    issues=get("issues.csv")
+    dup=get("groups.csv")
+    q=read_json(root/"quality.json")
+    expected={f"r{i}:{cell['value']}":(i,row,cell) for i,row in enumerate(data,1) for cell in conf["cells"]}
+    check(q["input_records"]==len(data) and len(ledger)==len(expected)==len(data)*len(conf["cells"]), "coverage")
+    check(len(set(r["ref"] for r in ledger))==len(ledger), "duplicate references")
+    kept, groups, buckets, attention = {}, defaultdict(list), defaultdict(list), []
+    bykey={}
+    for r in ledger:
+        ref=r["ref"]
+        i,row,cell=expected[ref]
+        check(r["record"]==str(i) and r["field"]==cell["value"] and r["raw_value"]==row[cell["value"]],ref+" raw")
+        check(r["raw_unit"]==(row[cell["unit_col"]] if "unit_col" in cell else cell["unit"]),ref+" unit")
+        check(r["raw_metric"]==(row[cell["metric_col"]] if "metric_col" in cell else cell["metric"]),ref+" metric")
+        check(json.loads(r["raw_key"])=={k:row[k] for k in conf["key"]},ref+" key")
+        check(r["source_id"]==(row[conf["id"]] if "id" in conf else str(i)),ref+" id")
+        if r["scale"]:
+            check(Fraction(r["parsed"])*Fraction(r["scale"])+Fraction(r["offset"])==Fraction(r["candidate"]),ref+" scale")
+        if r["state"]=="valid":
+            spec=conf["metrics"][r["metric"]]
+            check(r["target_unit"]==spec["unit"] and r["candidate"]!="",ref+" missing measurement")
+            if spec.get("kind","number")=="number":
+                value=Fraction(r["candidate"])
+                for k,op in [("min",Fraction.__ge__),("max",Fraction.__le__),("gt",Fraction.__gt__),("lt",Fraction.__lt__)]:
+                    if k in spec:
+                        check(op(value,Fraction(str(spec[k]))),ref+" limit "+k)
+                check(not spec.get("integer") or value.denominator==1,ref+" integer")
+        use=r["state"]=="valid" and r["disposition"]=="keep"
+        check(r["usable"]==str(int(use)) and r["clean_value"]==(r["candidate"] if use else ""),ref+" leakage")
+        if r["disposition"]=="keep":
+            kept[ref]=r
+        if r["flags"]!="[]" or r["state"]!="valid" or r["mode"] in ("unkeyed","conflict"):
+            attention.append(r)
+        pair=(r["key"],r["metric"])
+        if r["mode"]!="unkeyed":
+            check(bykey.setdefault(pair,r["group"])==r["group"],ref+" split key")
+        groups[r["group"]].append(r)
+        buckets["by_field",r["field"]].append(r)
+        buckets["by_metric",r["metric"]].append(r)
+    check(attention==issues, "issues coverage")
+    if conf.get("selection")=="row":
+        by_record=defaultdict(list)
+        for r in ledger:
+            by_record[int(r["record"])].append(r)
+        rg=get("row_groups.csv")
+        seen=[]
+        totals=Counter()
+        for g in rg:
+            ids=json.loads(g["records"])
+            seen.extend(ids)
+            check(json.loads(g["source_ids"])==[by_record[i][0]["source_id"] for i in ids],"row origins")
+            totals["duplicates"]+=int(len(ids)>1)
+            totals["conflicts"]+=int(g["mode"]=="conflict")
+            totals["unresolved"]+=int(g["mode"]=="conflict" and not g["selected_record"])
+            for i in ids:
+                state="hold" if not g["selected_record"] else ("keep" if str(i)==g["selected_record"] else "superseded")
+                totals[state]+=1
+                for r in by_record[i]:
+                    check(r["disposition"]==state and r["key"]==g["key"] and r["mode"]==g["mode"] and
+                          r["decision"]==g["decision"] and r["selected"]==(f"r{g['selected_record']}:{r['field']}" if g["selected_record"] else ""),"row selection")
+        check(sorted(seen)==list(range(1,len(data)+1)), "row group coverage")
+        wide=get("wide.csv")
+        check([int(w["record"]) for w in wide]==sorted({int(r["record"]) for r in kept.values()}),"wide coverage")
+        for w in wide:
+            for r in by_record[int(w["record"])]:
+                check(w["source_id"]==r["source_id"] and all(w["key."+k]==v for k,v in json.loads(r["key"]).items()),"wide id")
+                for prefix,k in (("value","clean_value"),("unit","target_unit"),("state","state"),
+                                 ("reason","reason"),("flags","flags"),("usable","usable")):
+                    check(w[prefix+"."+r["field"]]==r[k],"wide "+r["ref"])
+        check(q["row_selection"]==dict(kept=totals["keep"],held=totals["hold"],superseded=totals["superseded"],
+              unresolved=totals["unresolved"],
+              duplicates=totals["duplicates"],conflicts=totals["conflicts"]), "row totals")
+    check(len(kept)==len(clean) and {r["ref"] for r in clean}==set(kept),"clean coverage")
+    for r in clean:
+        src=kept[r["ref"]]
+        check(all(r[k]==src[k] for k in ("metric","state","flags","reason","group","source_id","usable")),r["ref"]+" carried fields")
+        check(all(r["key."+k]==v for k,v in json.loads(src["key"]).items()),"clean key")
+        check((r["value"],r["unit"])==(src["clean_value"],src["target_unit"]),"clean value")
+    multi={r["group"]:r for r in dup}
+    check(len(multi)==len(dup) and set(multi)=={k for k,g in groups.items() if len(g)>1},"duplicate groups")
+    for gid,rows in groups.items():
+        winners=[r["ref"] for r in rows if r["ref"] in kept]
+        check(len(winners)<=1 and len({(r["key"],r["metric"]) for r in rows})==1,gid+" winner or identity")
+        for r in rows:
+            check(int(r["group_size"])==len(rows) and r["selected"]==(winners or [""])[0],gid+" selection")
+            check(r["disposition"]==("keep" if r["ref"] in winners else ("superseded" if winners else "hold")), gid+" disposition")
+            if len(rows)>1:
+                check(all(multi[gid][k]==r[k] for k in ("key","metric","selected","decision","mode")),gid+" duplicate metadata")
+        if len(rows)>1:
+            check(json.loads(multi[gid]["members"])==[r["ref"] for r in rows],gid+" membership")
+    issue_ids={r["ref"] for r in issues}
+    def counts(rows, label):
+        holds=[r for r in rows if r["ref"] in kept]
+        n=len(rows)
+        s=Counter(r["state"] for r in rows)
+        counts=dict(cells=n,states=s,reasons=Counter(r["reason"] for r in rows),
+                    flags=Counter(x for r in rows for x in json.loads(r["flags"])),
+                    actions=Counter(x for r in rows for x in json.loads(r["actions"])),
+                    missing_rate=s["missing"]/n, duplicate_groups=len(set(r["group"] for r in rows)&set(multi)),
+                    conflict_groups=len({r["group"] for r in rows if r["mode"]=="conflict"}),
+                    unresolved_groups=len({r["group"] for r in rows if r["mode"]=="conflict" and not r["selected"]}),
+                    disposition=Counter(r["disposition"] for r in rows),clean_rows=len(holds),
+                    usable=sum(bool(r["clean_value"]) for r in rows),clean_missing=sum(r["state"]=="missing" for r in holds),
+                    clean_blank=sum(not r["clean_value"] for r in holds),attention=sum(r["ref"] in issue_ids for r in rows))
+        return counts
+    check(counts(ledger,"all")==q["all_cells"],"global counts")
+    for b in ("by_field","by_metric"):
+        check({k:counts(rows,k) for (branch,k),rows in buckets.items() if branch==b}==q[b],b)
+    from audit import report
+    check((root/"report.md").read_bytes()==report(q,conf["basis"]).encode(),"report")
+    return dict(checked=True,records=len(data),cells=len(ledger),clean=len(clean),groups=len(dup),attention=len(issues),status=meta["status"])
+
+
+def contract(case, output):
+    """Guard obvious omissions, never derive answers or invent contract fields."""
+    spec=read_json(case)
+    result=read_json(output)
+    check(isinstance(result,dict) and "case_id" in result and result["case_id"]==spec["case_id"],"case_id")
+    form=spec["output_contract"]
+    if isinstance(form,dict) and "properties" in form and isinstance(form["properties"],dict):
+        keys=list(form["properties"])
+        if isinstance(form.get("required"),list):
+            keys+=form["required"]
+    elif isinstance(form,dict) and isinstance(form.get("required_fields"),list):
+        keys=form["required_fields"]
+    elif isinstance(form,dict) and isinstance(form.get("required"),list):
+        keys=form["required"]
+    elif isinstance(form,list):
+        keys=form
+    elif isinstance(form,dict):
+        keys=list(form)
+    else:
+        raise ValueError("inspect output_contract manually; free text")
+    keys=[x if isinstance(x,str) else x.get("name",x.get("field")) if isinstance(x,dict) else None for x in keys]
+    check(keys and all(isinstance(k,str) for k in keys),"unrecognized contract; inspect manually")
+    check(set(keys)<=set(result),f"inspect missing fields or contract shape: {sorted(set(keys)-set(result))}")
+    return {"checked":"case_id and top-level names only","fields":keys,"empty_or_null":[k for k in keys if result[k] in (None,"",[],{})]}
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("path",type=Path,help="audit directory, or case.json followed by result.json")
+    p.add_argument("result",nargs="?",type=Path)
+    args=p.parse_args()
+    try:
+        print(json.dumps(contract(args.path,args.result) if args.result else verify(args.path), ensure_ascii=False))
+    except Exception as exc:
+        sys.exit(f"{type(exc).__name__}: {exc}")

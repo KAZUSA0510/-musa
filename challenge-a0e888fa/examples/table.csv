@@ -1,0 +1,18 @@
+rid,table,arm,day,measure,reading,unit
+01,T1,Alpha,0,load,0,mg/L
+02,T1," alpha ",0,load,0.000,μg/L
+03,T1,Beta,0,load,1.25×10³,µg/L
+04,T1,Beta,1,load,ND,mg/L
+05,T1,Beta,2,load,<0.01,mg/L
+06,T1,Beta,3,load,-999,mg/L
+07,T1,Beta,4,load,−1,mg/L
+08,T1,Beta,5,load,1.50,ppm
+09,T1,Beta,6,load,2,mg/L
+10,T1,Beta,6,load,3,mg/L
+11,T1,Beta,7,load,15,mg/L
+12,T1,,8,load,1,mg/L
+13,T1,Beta,8,share,0.0310,fraction
+14,T1,Beta,9,share,101,%
+15,T1,Beta,10,share,,%
+16,T1,Beta,11,share,3.10%,%
+17,T1,Beta,11,share,3.10%,%

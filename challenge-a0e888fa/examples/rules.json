@@ -1,0 +1,20 @@
+{
+  "basis": "Synthetic protocol §1, one printed cell per table × arm × day × measure. Equal repeats keep first, conflicting readings held. Arm labels case-insensitive.",
+  "delimiter": ",",
+  "encoding": "utf-8-sig",
+  "id": "rid",
+  "key": ["table", "arm", "day"],
+  "normalize": {"arm": "fold"},
+  "cells": [{"value": "reading", "metric_col": "measure", "unit_col": "unit"}],
+  "missing": {"": "blank", "ND": "not_detected", "-999": "sentinel"},
+  "metrics": {
+    "load": {
+      "basis": "Synthetic protocol §2. Nonnegative loading, review above 10 mg/L. Micrograms / 1000.",
+      "unit": "mg/L", "units": {"μg/L": "0.001"}, "numeric_missing": {"-999": "sentinel"}, "min": "0", "warn_max": "10"
+    },
+    "share": {
+      "basis": "Synthetic protocol §3. Share in percent, closed interval [0,100]. Fraction × 100.",
+      "unit": "%", "units": {"fraction": "100"}, "min": "0", "max": "100", "embedded": true
+    }
+  }
+}

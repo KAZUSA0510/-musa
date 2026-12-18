@@ -1,0 +1,303 @@
+"""Rule-driven normalization of transcribed aggregate cells. Python 3.9+."""
+import re
+import unicodedata as ud
+from datetime import datetime
+from decimal import Decimal as D, Inexact, localcontext
+
+NUM = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
+SUP = str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789")
+SUB = str.maketrans("０１２３４５６７８９＋－−．，％＜＞＝", "0123456789+--.,%<>=")
+BASE = "basis id key cells metrics normalize aliases missing missing_keys resolve priority encoding delimiter selection".split()
+METRIC = ("basis kind unit units min max gt lt warn_min warn_max integer decimal thousands "
+          "missing numeric_missing embedded values formats recode").split()
+CELL = "value metric metric_col unit unit_col".split()
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def check_fields(obj, names, label):
+    require(isinstance(obj, dict), f"{label} must be an object")
+    extra = set(obj) - set(names)
+    require(not extra, f"{label}: unsupported keys {sorted(extra)}")
+
+
+def txt(s):
+    return ud.normalize("NFC", str(s)).strip()
+
+
+def usym(s):
+    return txt(s).replace("µ", "μ").replace("％", "%")
+
+
+def decimal(s):
+    s = str(s)
+    require(NUM.fullmatch(s) and len(s) < 256, f"invalid finite decimal {s!r}")
+    d = D(s)
+    require(abs(d.as_tuple().exponent) <= 1000 and abs(d.adjusted()) <= 1000, "unsafe exponent")
+    return d
+
+
+def unit_map(m):
+    target = m["unit"]
+    result = {}
+    for u, f in m.get("units", {}).items():
+        pair = f if isinstance(f, list) else [f, "0"]
+        require(len(pair) == 2, f"expected [scale,offset] for {u}")
+        scale, offset = map(decimal, pair)
+        require(scale != 0, "zero unit scale")
+        k = usym(u)
+        require(k not in result or result[k] == (scale, offset), f"ambiguous unit {u}")
+        result[k] = (scale, offset)
+    if target:
+        require(result.get(usym(target), (1, 0)) == (1, 0), "target unit cannot rescale itself")
+        result[usym(target)] = (D(1), D(0))
+    require(result, 'for unitless quantities declare units={"":"1"}')
+    return result
+
+
+def validate(c, columns):
+    check_fields(c, BASE, "rules")
+    require(isinstance(c.get("basis"), str) and c["basis"].strip(), "cite the dictionary and work order in basis")
+    key = c["key"]
+    require(isinstance(key, list) and len(set(key)) == len(key) and "@metric" not in key, "bad key")
+    require(c["cells"] and c["metrics"], "no cells or metric rules")
+    require(isinstance(c.get("missing_keys", []), list), "missing_keys must be a list")
+    require(c.get("resolve", "hold") in ("hold", "unique_valid"), "unknown conflict policy")
+    used = set(key)
+    if "id" in c:
+        used.add(c["id"])
+    if "priority" in c:
+        p = c["priority"]
+        check_fields(p, ["field", "order"], "priority")
+        require(isinstance(p["order"], list) and p["order"] and len(set(p["order"])) == len(p["order"]), "bad priority order")
+        used.add(p["field"])
+    for opt in ("normalize", "aliases"):
+        check_fields(c.get(opt, {}), key + ["@metric"], opt)
+    for k, op in c.get("normalize", {}).items():
+        require(op in ("exact", "trim", "space", "fold", "compact","upper"), f"bad normalization {k}")
+    for k, mapping in c.get("aliases", {}).items():
+        require(isinstance(mapping, dict) and all(isinstance(v, str) and v.strip() for v in mapping.values()), f"bad aliases {k}")
+    for cell in c["cells"]:
+        check_fields(cell, CELL, "cell")
+        require(("metric" in cell) != ("metric_col" in cell), "supply metric or metric_col")
+        require(("unit" in cell) != ("unit_col" in cell), "supply unit or unit_col")
+        if "metric" in cell:
+            require(norm(cell["metric"], "@metric", c) in c["metrics"], "undefined fixed metric")
+            require(norm(cell["metric"], "@metric", c) not in c.get("missing_keys",[]), "fixed metric marked missing")
+        used.add(cell["value"])
+        used.update(cell[f] for f in ("metric_col", "unit_col") if f in cell)
+    require(used <= set(columns), f"missing columns: {sorted(used - set(columns))}")
+    require(len({cell["value"] for cell in c["cells"]}) == len(c["cells"]), "repeated value column")
+    require(c.get("selection","cell") in ("cell","row"), "expected cell or row selection")
+    if c.get("selection")=="row":
+        require(all("metric" in a for a in c["cells"]) and
+                len({norm(a["metric"],"@metric",c) for a in c["cells"]})==len(c["cells"]),
+                "row selection requires distinct fixed metrics")
+    for name, m in c["metrics"].items():
+        check_fields(m, METRIC, name)
+        require(name.strip() and isinstance(m["unit"], str), f"missing name or unit {name}")
+        kind = m.get("kind", "number")
+        require(kind in ("number", "date", "category"), f"unknown kind {kind}")
+        if kind == "category":
+            require(isinstance(m.get("values"), dict) and m["values"] and all(isinstance(x,str) and x for x in m["values"].values()), f"bad categories for {name}")
+        if kind == "date":
+            require(isinstance(m.get("formats"), list) and m["formats"], f"date formats needed for {name}")
+        if kind != "number":
+            check_fields(m, "basis kind unit units values formats missing recode".split(), name)
+            require(all(pair == (1, 0) for pair in unit_map(m).values()), "non-numeric scaling")
+        else:
+            require(isinstance(m.get("integer", False), bool) and isinstance(m.get("embedded", False), bool), "use booleans")
+            require(m.get("decimal", ".") in (".", ",") and m.get("thousands") in (None, ".", ",", " ", "'") and m.get("decimal", ".") != m.get("thousands"), f"bad separators for {name}")
+            unit_map(m)
+            seen = {}
+            for token, label in m.get("numeric_missing", {}).items():
+                n = decimal(token)
+                require(isinstance(label, str) and label and seen.setdefault(n, label)==label, "ambiguous numeric sentinel")
+            if "warn_min" in m and "warn_max" in m:
+                require(decimal(m["warn_min"]) <= decimal(m["warn_max"]), "inconsistent warning limits")
+            for k in ("min", "max", "gt", "lt", "warn_min", "warn_max"):
+                if k in m:
+                    decimal(m[k])
+            for lo in ("min", "gt"):
+                for hi in ("max", "lt"):
+                    if lo in m and hi in m:
+                        a, b = decimal(m[lo]), decimal(m[hi])
+                        require(a < b or (a == b and lo == "min" and hi == "max"), f"inconsistent limits {name}")
+        for d in (c, m):
+            require(isinstance(d.get("missing", {}), dict) and all(isinstance(x, str) and x for x in d.get("missing", {}).values()), "missing must map tokens to labels")
+        for token, replacement in m.get("recode",{}).items():
+            require(isinstance(replacement,str) and replacement.strip() and not token_type(token,m,c), "cannot recode a missing token")
+
+
+def norm(s, field, c):
+    op = c.get("normalize", {}).get(field, "exact")
+    if op != "exact":
+        s = txt(s)
+    if op in ("fold", "space", "compact"):
+        s = " ".join(s.split())
+    if op in ("fold", "compact"):
+        s = s.casefold()
+    if op == "upper":
+        s = s.upper()
+    if op == "compact":
+        s = "".join(s.split())
+    return c.get("aliases", {}).get(field, {}).get(s, s) if s.strip() else ""
+
+
+def parse_number(s, m):
+    s = s.translate(SUB).replace("\u00a0", " ").replace("\u202f", " ")
+    s = re.sub(r"\s*[×xX·]\s*10\s*([⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+)$", lambda a: "e"+a[1].translate(SUP), s)
+    s = re.sub(r"\s*[×xX·]\s*10\s*\^\s*([+-]?[0-9]+)$", r"e\1", s)
+    sep, group = m.get("decimal", "."), m.get("thousands")
+    if group and group in s:
+        g, dot = re.escape(group), re.escape(sep)
+        require(re.fullmatch(rf"[+-]?[0-9]{{1,3}}(?:{g}[0-9]{{3}})+(?:{dot}[0-9]+)?(?:[Ee][+-]?[0-9]+)?", s), "malformed groups")
+        s = s.replace(group, "")
+    if sep == ",":
+        require("." not in s, "unexpected decimal point")
+        s = s.replace(",", ".")
+    return decimal(s)
+
+
+def token_type(s, m, c):
+    mapping = {**c.get("missing", {}), **m.get("missing", {})}
+    if s in mapping:
+        return mapping[s]
+    if m.get("kind","number")=="number" and s.translate(SUB) in mapping:
+        return mapping[s.translate(SUB)]
+    if not s:
+        return "blank"
+    return None
+
+
+def evaluate(raw, unit, m, c):
+    """Preserve parser/QC and duplicate decisions on independent axes."""
+    x = dict(state="invalid", reason="", parsed="", effective_unit=unit,
+             scale="", offset="", candidate="", target_unit="", flags=[], actions=[])
+    def stop(state, reason):
+        x.update(state=state, reason=reason)
+        return x
+    if m is None:
+        return stop("review", "unknown_metric")
+    x["target_unit"] = m["unit"]
+    rules = unit_map(m)
+    s, u = txt(raw), usym(unit)
+    if s != raw:
+        x["actions"].append("trim_or_nfc")
+    typ = token_type(s, m, c)
+    kind = m.get("kind", "number")
+    if not typ and s in m.get("recode", {}):
+        s = m["recode"][s]
+        x["actions"].append("dictionary_recode")
+        typ = token_type(s, m, c)
+    if not typ and kind == "number" and m.get("embedded", False):
+        for suffix in sorted((a for a in set(m.get("units", {})) | {m["unit"]} if a), key=len, reverse=True):
+            if usym(s).endswith(usym(suffix)):
+                num = s[:-len(suffix)].strip()
+                if u and u != usym(suffix):
+                    return stop("review", "unit_disagreement")
+                s, u = num, usym(suffix)
+                x["actions"].append("split_unit")
+                typ = token_type(s, m, c)
+                break
+    x["effective_unit"] = u
+    if u not in rules:
+        x["flags"].append("unknown_unit" if u else "absent_unit")
+    if typ:
+        return stop("missing", typ)
+    if u != unit or u != m["unit"]:
+        x["actions"].append("unit_mapping" if u in rules else "unit_check")
+    if kind == "category":
+        if s not in m["values"]:
+            return stop("review", "unknown_category")
+        val = m["values"][s]
+        x["parsed"] = s
+    elif kind == "date":
+        dates = set()
+        for fmt in m["formats"]:
+            try:
+                d = datetime.strptime(s, fmt)
+                dates.add(d.isoformat() if re.search(r"%[HIMSpfzX]", fmt) else d.date().isoformat())
+            except ValueError:
+                continue
+        if len(dates) != 1:
+            return stop("review" if dates else "invalid", "ambiguous_date" if dates else "bad_date")
+        val = dates.pop()
+        x["parsed"] = s
+    else:
+        match = re.fullmatch(r"(<=|>=|[<>≤≥])\s*(.+)", s.translate(SUB))
+        try:
+            n = parse_number(match[2] if match else s, m)
+        except ValueError:
+            return stop("invalid", "not_numeric")
+        x["parsed"] = str(n)
+        if match:
+            return stop("censored", match[1] + str(n))
+        for token, label in m.get("numeric_missing", {}).items():
+            if decimal(token) == n:
+                return stop("missing", label)
+        if u not in rules:
+            return stop("review", x["flags"][0])
+        a, b = rules[u]
+        x.update(scale=str(a), offset=str(b))
+        with localcontext() as ctx:
+            ctx.prec = 4600
+            ctx.traps[Inexact] = True
+            y = n * a + b
+        if (a,b) != (1,0):
+            x["actions"].append("convert")
+        val = format(y, "f")
+        x["candidate"] = val
+        for k, fail in [("min", D.__lt__), ("max", D.__gt__), ("gt", D.__le__), ("lt", D.__ge__),
+                        ("warn_min", D.__lt__), ("warn_max", D.__gt__)]:
+            if k in m and fail(y, decimal(m[k])):
+                x["flags"].append(k)
+        if m.get("integer") and y != y.to_integral_value():
+            x["flags"].append("non_integer")
+        if any(not f.startswith("warn_") for f in x["flags"]):
+            return stop("invalid", "hard_qc")
+    if u not in rules:
+        return stop("review", x["flags"][0])
+    x["candidate"] = val
+    if val != s:
+        x["actions"].append("format")
+    return stop("valid", "soft_qc_keep" if x["flags"] else "pass")
+
+
+def value_signature(r,c):
+    v = r["candidate"]
+    m = c["metrics"].get(r["metric"], {})
+    if r["state"] == "valid":
+        return ("valid", D(v) if m.get("kind", "number") == "number" else v, r["target_unit"])
+    return (r["state"], r["reason"], r["raw_value"], r["raw_unit"])
+
+
+def classify(rows, c, vectors=None):
+    """Choose only among source rows. Never synthesize a value."""
+    def cells(r):
+        return vectors[r["record"]] if vectors is not None else [r]
+    def signature(r):
+        return tuple(value_signature(x,c) for x in cells(r))
+    equal = len({signature(r) for r in rows}) == 1
+    if len(rows) == 1:
+        return "single", rows[0], "only_record"
+    raw = {tuple((x["raw_key"], x["raw_metric"], x["raw_value"], x["raw_unit"]) for x in cells(r)) for r in rows}
+    mode = ("exact" if len(raw) == 1 else "equivalent") if equal else "conflict"
+    pool = rows
+    if "priority" in c:
+        order = c["priority"]["order"]
+        ranks = {s:i for i,s in enumerate(order)}
+        best = min(ranks.get(r["priority"],len(order)) for r in rows)
+        pool = [r for r in rows if ranks.get(r["priority"],len(order)) == best]
+        if len(pool) < len(rows) and len({signature(r) for r in pool}) == 1:
+            return mode, pool[0], "explicit_priority"
+    if equal:
+        return mode, rows[0], "first_equivalent"
+    if c.get("resolve") == "unique_valid":
+        valid = [r for r in pool if all(x["state"]=="valid" for x in cells(r))]
+        if valid and len({signature(r) for r in valid}) == 1:
+            return mode, valid[0], "unique_valid_class"
+    return mode, None, "unresolved_conflict"

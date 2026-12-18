@@ -1,0 +1,9 @@
+source,field,role,grain_or_domain,unit_rule,missing_rule,qc_or_key_rule,basis
+table.csv,rid,trace,text with leading zeroes,,,never a business key,Synthetic protocol section 1
+table.csv,table,key,table panel,,,exact,Synthetic protocol section 1
+table.csv,arm,key,arm label,,,trim and ignore case,Synthetic protocol section 1
+table.csv,day,key,day code,,,exact,Synthetic protocol section 1
+table.csv,measure,metric,load or share,,,part of business key,Synthetic protocol section 1
+table.csv,reading,number,load,mg/L or µg/L divided by 1000 to mg/L,blank | ND not detected | -999 sentinel | inequality censored,nonnegative and review above 10,Synthetic protocol section 2
+table.csv,reading,number,share,% or fraction times 100 to %,blank | ND not detected | -999 sentinel | inequality censored,0 to 100 inclusive,Synthetic protocol section 3
+table.csv,unit,unit,case sensitive,per measure,unknown requires review,no default unit,Synthetic protocol sections 2-3
