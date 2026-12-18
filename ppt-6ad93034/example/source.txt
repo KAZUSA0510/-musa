@@ -1,0 +1,4 @@
+Synthetic timing exercise. All data in this file are illustrative.
+Methods. One paired run on the same input. Durations are wall time.
+Table 1. Old 30 s. New 24 s.
+Limitations. A single pair cannot establish repeatability.
