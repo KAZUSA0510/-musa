@@ -49,9 +49,9 @@ changed = [r for r in rows if json.loads(r["actions"]) or
 [checks 示例](../examples/checks.json) 假定示例合同中 `files` 是相对文件名列表，`stats` 含 `retained`、`usable`、`missing` 三个整数。正式运行只采用真实字段名，不能照抄示例结果。检查配置仅在工作目录使用。
 
 - `paths` 为 result 的 JSON 指针列表，如 `["/files/0/path","/report"]`。每个指针应指向一个文件名或一组文件名。可另用 `files` 声明工单固定路径。检查文件必须位于结果目录内、存在且不为空，返回 SHA-256。
-- `tables` 每项的 `file` 相对于结果目录。`columns` 为必需列，`key` 为非空唯一联合键，例如 `["table","day","group","metric"]`。没有唯一键时省略此项。支持 `encoding`、`delimiter`，默认 UTF-8-sig 和逗号。
-- `counts` 把结果中的整数指针与最终 CSV 的筛选条件对应。`{}` 统计全部行，`{"usable":"1","metric":"load"}` 统计同时匹配两列的行。筛选值为原 CSV 字符串。比例、非精确容差、跨表运算及派生列另由适配代码核对。
-- `verify.py CASE RESULT` 支持字段名列表、字段说明映射、required_fields、常见 JSON Schema 的 properties、required、type、items、enum、const、数值范围、长度、additionalProperties。显式声明的必需字段严格检查。可选字段缺省会提示。按题面核对每个需交字段，即使声明中没有 required。它只实现部分约束，不解析自然语言语义。对 manual_review 中的条目、输出文件内容和合同的条件分支逐项检查。
+- `tables` 每项的 `file` 相对于结果目录。`columns` 为必需列，`exact_columns` 可独立声明完整列名及顺序，`key` 为非空唯一联合键，例如 `["table","day","group","metric"]`。没有唯一键时省略此项。支持 `encoding`、`delimiter`，默认 UTF-8-sig 和逗号。
+- `counts` 把结果中的整数指针与最终 CSV 的筛选条件对应。`{}` 统计全部行，`{"usable":"1","metric":"load"}` 统计同时匹配两列的行。筛选值为原 CSV 字符串。比例用 `rates` 另算，跨表运算及派生列由适配代码核对。
+- `verify.py CASE RESULT` 支持字段名列表、字段说明映射、required_fields、显式 required_files 中的文件、常见 JSON Schema 的 properties、required、type、items、enum、const、数值范围、长度、additionalProperties。显式声明的必需字段严格检查。可选字段缺省会提示。按题面核对每个需交字段，即使声明中没有 required。它只实现部分约束，不解析自然语言语义。对 manual_review 中的条目、输出文件内容和合同的条件分支逐项检查。
 
 ## 按键复核交付表
 
@@ -69,6 +69,21 @@ python3 "$S/scripts/verify.py" /input/case.json "$O/result.json" --checks "$W/ch
 ```
 
 1. 先复算审计目录。`source` 默认 `clean.csv`，也可选择 ledger、changes、issues、groups、row_groups 或 wide 的 CSV 文件。`where` 在源表上按原文等值筛选，多个条件须同时满足。省略则选全部。
-2. `map` 从交付列指向源列，省略时按全部交付列同名匹配。两边的键必须非空且唯一。按键比对完整集合与逐列内容，顺序不限。键不唯一时应补入原格号或真实联合键。若工单指定顺序，单独检查。
+2. `map` 从交付列指向源列，省略时按全部交付列同名匹配。源列还可写 `src.原列名` 从源快照还原元数据，例如 `"map":{"ID":"source_id","page":"src.print_ref","warn":"warn"}`。适用于可定位到单行的表，不适用于多来源组表。`ledger.csv` 可映射 `chosen_id` 检查选择结果。两边的键必须非空且唯一。按键比对完整集合与逐列内容，顺序不限。键不唯一时应补入原格号或真实联合键。若工单指定顺序，单独检查。
 3. 默认逐字符相同。仅 `decimal` 列允许 0 与 0.00 等数值等价写法。空值始终区别于零，键保留前导零。按合同另验舍入、有效位和日期格式。
 4. 对 `unchecked_columns` 列出的未映射列和多行汇总，写独立断言。派生统计先用 `counts` 从落盘文件核对计数，再复算分母、比例和分类。`match` 与 `--audit` 配套使用，只有文件和计数检查时省略两者。
+
+## 分子和分母来自同一份落盘文件
+
+使用工单脚本时把整份检查配置赋给 `j.checks`。例如只核对保留的 load 指标的缺失率，另核对全表行数。
+
+```python
+j.checks = {"tables":[{
+    "file":"selected.csv", "key":["id","metric"],
+    "counts":{"/retained":{}},
+    "rates":{"/stats/missing_rate":{
+        "of":{"metric":"load"}, "where":{"state":"missing"}, "atol":"1e-12"}}
+}]}
+```
+
+`of` 筛选分母，省略时用全部交付行。`where` 在分母内筛选分子。`scale` 默认 1，交付百分数数值时设 100。`atol` 是交付尺度的绝对容差，默认零。按工单允许的舍入精度设定。支持零分母对应 JSON null。若规定其他表达，另写对应断言。核对记录保留实际分子、分母和容差。多标签计数先按 ref 或 record 去重。重跑时如结果有变化先检查输入指纹，不把旧版报告复制到新结果中。

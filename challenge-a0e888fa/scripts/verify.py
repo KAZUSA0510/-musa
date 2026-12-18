@@ -33,7 +33,7 @@ def verify(root):
         with (root/name).open(encoding="utf-8",newline="") as f:
             return list(csv.DictReader(f,strict=True))
     meta=read_json(root/"manifest.json")
-    from audit import build, load, table, js, report, change_rows, source_columns, decision_index
+    from audit import build, load, table, js, report, change_rows, source_columns, decision_index, impact
     from rules import validate, unit_map
     conf=load((root/"rules.json").read_text(encoding="utf-8-sig"))
     files=set("source.csv rules.json ledger.csv clean.csv changes.csv issues.csv groups.csv quality.json report.md audit.py rules.py verify.py delivery.py".split())
@@ -43,9 +43,11 @@ def verify(root):
     for f in files:
         check(hashlib.sha256((root/f).read_bytes()).hexdigest()==meta["sha256"][f],f+" digest")
     enc=conf.get("encoding","utf-8-sig")
-    names,data,sep=table((root/"source.csv").read_bytes(),enc,conf.get("delimiter"))
+    names,data,sep=table((root/"source.csv").read_bytes(),enc,conf.get("delimiter"),
+                         allow_replacement=conf.get("quarantine_replacement",False))
     check((enc,sep,conf["basis"])==(meta["encoding"],meta["delimiter"],meta["basis"]),"source settings")
     validate(conf,names)
+    coefficients={k:unit_map(m) for k,m in conf["metrics"].items()}
     # Rebuild from the frozen input. A candidate, its copied scale and the net
     # table can agree with one another while all three disagree with the rules.
     expected_rows, expected_clean, _, expected_groups = build(data,conf)
@@ -67,6 +69,7 @@ def verify(root):
     check([r["ref"] for r in clean]==[r["ref"] for r in expected_clean],"selected ref order")
     check(q["source_columns"]==source_columns(data,conf),"source column profile")
     check(q["decision_index"]==decision_index(expected_rows),"decision index")
+    check(q["impact"]==impact(expected_rows),"pre/post impact")
     changes=get("changes.csv")
     check(changes==list(change_rows(expected_rows)),"changes replay")
     check(len(changes)==q["change_cells"] and len({x["ref"].split(":",1)[0] for x in changes})==q["change_records"],"change coverage")
@@ -83,7 +86,7 @@ def verify(root):
         check(json.loads(r["raw_key"])=={k:row[k] for k in conf["key"]},ref+" key")
         check(r["source_id"]==(row[conf["id"]] if "id" in conf else str(i)),ref+" id")
         if r["scale"]:
-            factor,offset=unit_map(conf["metrics"][r["metric"]])[r["effective_unit"]]
+            factor,offset=coefficients[r["metric"]][r["effective_unit"]]
             check(Fraction(factor)==Fraction(r["scale"]) and Fraction(offset)==Fraction(r["offset"]),ref+" rule coefficients")
             value=r["bound"] if r["state"]=="censored" else r["candidate"]
             check(Fraction(r["parsed"])*Fraction(factor)+Fraction(offset)==Fraction(value),ref+" scale")
@@ -101,6 +104,7 @@ def verify(root):
                 check(not spec.get("integer") or value.denominator==1,ref+" integer")
         use=r["state"]=="valid" and r["disposition"]=="keep"
         check(r["usable"]==str(int(use)) and r["clean_value"]==(r["candidate"] if use else ""),ref+" leakage")
+        check(r["warn"]==str(int(any(k.startswith("warn_") for k in json.loads(r["flags"])))),ref+" warning")
         if r["disposition"]=="keep":
             kept[ref]=r
         if r["flags"]!="[]" or r["state"]!="valid" or r["mode"] in ("unkeyed","conflict"):
@@ -149,7 +153,7 @@ def verify(root):
     check(len(kept)==len(clean) and {r["ref"] for r in clean}==set(kept),"clean coverage")
     for r in clean:
         src=kept[r["ref"]]
-        check(all(r[k]==src[k] for k in ("metric","state","flags","reason","group","source_id","usable","comparator","bound","bound_unit")),r["ref"]+" carried fields")
+        check(all(r[k]==src[k] for k in ("metric","state","flags","reason","group","source_id","usable","warn","comparator","bound","bound_unit")),r["ref"]+" carried fields")
         check(all(r["key."+k]==v for k,v in json.loads(src["key"]).items()),"clean key")
         check((r["value"],r["unit"])==(src["clean_value"],src["target_unit"]),"clean value")
     multi={r["group"]:r for r in dup}
@@ -159,6 +163,7 @@ def verify(root):
         check(len(winners)<=1 and len({(r["key"],r["metric"]) for r in rows})==1,gid+" winner or identity")
         for r in rows:
             check(int(r["group_size"])==len(rows) and r["selected"]==(winners or [""])[0],gid+" selection")
+            check(r["chosen_id"]==(kept[winners[0]]["source_id"] if winners else ""),gid+" selected source ID")
             check(r["disposition"]==("keep" if r["ref"] in winners else ("superseded" if winners else "hold")), gid+" disposition")
             if len(rows)>1:
                 check(all(multi[gid][k]==r[k] for k in ("key","metric","selected","decision","mode")),gid+" duplicate metadata")
@@ -185,14 +190,30 @@ def verify(root):
     check(counts(ledger,"all")==q["all_cells"],"global counts")
     for b in ("by_field","by_metric"):
         check({k:counts(rows,k) for (branch,k),rows in buckets.items() if branch==b}==q[b],b)
+    for metric,pair in q["impact"].items():
+        v=q["by_metric"][metric]
+        for phase,states,n in (("input",v["states"],v["cells"]),("kept",v["post_states"],v["clean_rows"])):
+            a=pair[phase]
+            check(a["n"]==n==a["valid"]+a["no_point"] and
+                  all(a[name]==states.get(name,0) for name in ("valid","missing","invalid","censored","review"))
+                  and a["extra"]==a["members"]-a["groups"],metric+" "+phase+" impact balance")
+        check(pair["kept"]["valid"]==v["usable"] and pair["kept"]["groups"]==0 and
+              pair["input"]["groups"]==v["duplicate_groups"],metric+" impact groups")
     check((root/"report.md").read_bytes()==report(q,conf["basis"]).encode(),"report")
     return dict(checked=True,records=len(data),cells=len(ledger),clean=len(clean),groups=len(dup),attention=len(issues),status=meta["status"])
 
 
 def contract(case, output, checks=None, audit=None):
-    from delivery import check_files, check_result
+    from delivery import check_files, check_result, file_declarations
     result=read_json(output)
-    report=check_result(read_json(case),result)
+    spec=read_json(case)
+    report=check_result(spec,result)
+    filenames,manual=file_declarations(spec["output_contract"])
+    if filenames:
+        report["required_files"]=check_files(output.parent,result,{"files":filenames})["sha256"]
+    if isinstance(spec["output_contract"],dict) and "required_files" in spec["output_contract"]:
+        report["manual_review"]=[x for x in report["manual_review"] if x!="$ required_files"]
+    report["manual_review"].extend(manual)
     if audit is not None:
         check(checks is not None, "--audit requires --checks")
         report["audit"]=verify(audit)

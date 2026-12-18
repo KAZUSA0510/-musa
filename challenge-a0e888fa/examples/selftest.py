@@ -1,6 +1,8 @@
 """Local synthetic checks. No platform cases or official scores."""
 import csv
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -301,6 +303,149 @@ class TestTables(unittest.TestCase):
                 contract(case,res)
         res.write_text('{"case_id":"test","n":0}',encoding="utf-8")
         self.assertEqual(contract(case,res)["empty_or_null"],[])
+
+    def test_missing_lexemes_keep_their_meaning(self):
+        rows=self.run_case("rid,table,arm,day,measure,reading,unit\n"
+              "1,T,A,1,load,-999,mg/L\n2,T,A,1,load,−999.00,mg/L\n"
+              "3,T,A,2,load,ND,mg/L\n4,T,A,2,load, ND ,mg/L\n"
+              "5,T,A,3,load,ND,mg/L\n6,T,A,3,load,-999,mg/L\n"
+              "7,T,A,4,load, ND ,X\n8,T,A,4,load,ND,X\n")
+        self.assertEqual([r["disposition"] for r in rows],["keep","superseded"]*2+["hold"]*4)
+        self.assertFalse(any(r["clean_value"] for r in rows))
+        self.assertEqual(rows[1]["raw_value"],"−999.00")
+
+    def test_reversible_bytes_without_imputation(self):
+        text=("rid,table,arm,day,measure,reading,unit\n"
+              "01,T,A,1,load,250,Âµg/L\n02,T,A,2,load,âˆ’999.0,mg/L\n"
+              "03,T,A,3,load,250,Âµg/mL\n04,T,A,4,load,−999.0,mg/L\n"
+              "05,T,A,5,load,1e999999999999999999999,mg/L\n"
+              "06,T,A,6,load,1.5×10^{−2},mg/L\n")
+        plain=self.run_case(text,out="strict")
+        self.assertEqual([r["state"] for r in plain],["review","invalid","review","missing","invalid","valid"])
+        self.m["repair_encoding"]=["cp1252"]
+        rows=self.run_case(text)
+        self.assertEqual([r["state"] for r in rows],["valid","missing","review","missing","invalid","valid"])
+        self.assertEqual([r["clean_value"] for r in rows],["0.250","","","","","0.015"])
+        self.assertIn("decode_unit_cp1252",rows[0]["actions"])
+        self.assertIn("decode_value_cp1252",rows[1]["actions"])
+        self.assertNotIn("decode_unit",rows[2]["actions"])
+        self.assertEqual((rows[1]["raw_value"],rows[1]["reason"]),("âˆ’999.0","sentinel"))
+
+    def test_combined_contract_and_required_files(self):
+        case,res=self.root/"case.json",self.root/"result.json"
+        form=dict(properties={"n":{"type":"integer"},"x":{"type":"array","uniqueItems":True}},
+                  required_fields=["n","x"],required_files=["export.csv"])
+        case.write_text(json.dumps(dict(case_id="A",output_contract=form)),encoding="utf8")
+        for obj,issue in [({"x":[]},"missing"),({"x":[0,0],"n":0},"duplicate"),({"x":[0,False],"n":0},"absent")]:
+            res.write_text(json.dumps(dict(case_id="A",**obj)),encoding="utf8")
+            with self.assertRaisesRegex(ValueError,issue):
+                contract(case,res)
+        (self.root/"export.csv").write_bytes(b"rid,v\n1,0\n")
+        self.assertEqual(contract(case,res)["manual_review"],[])
+        case.write_text(json.dumps(dict(case_id="A",output_contract=[
+            {"name":"n","type":"integer"},{"name":"note","required":False}])),encoding="utf8")
+        self.assertEqual(contract(case,res)["omitted_optional"],["$/note"])
+
+    def test_final_denominators(self):
+        from delivery import table_rates
+        rows=[dict(m="A",state="missing"),dict(m="A",state="valid"),dict(m="B",state="valid")]
+        tests={"/percent":{"of":{"m":"A"},"where":{"state":"missing"},"scale":100},
+               "/empty":{"of":{"m":"C"},"where":{"state":"missing"}}}
+        res=dict(percent=50,empty=None)
+        self.assertEqual(table_rates(rows,["m","state"],res,tests)["/percent"]["denominator"],2)
+        for bad in [dict(res,percent=33.33),dict(res,empty=0)]:
+            with self.assertRaises(ValueError):
+                table_rates(rows,["m","state"],bad,tests)
+
+    def test_print_locations_and_winners(self):
+        source=("rid,table,arm,day,measure,reading,unit,page\n"
+                "01,T,A,0,load,0,mg/L,p1:A2\n02,T,A,0,load,0.00,µg/L,p1:A3\n"
+                "03,T,B,1,load,11,mg/L,p1:B1\n")
+        self.run_case(source)
+        case,res,plan=[self.root/name for name in ("case.json","result.json","checks.json")]
+        case.write_text('{"case_id":"demo","output_contract":["n"]}',encoding="utf-8")
+        res.write_text('{"case_id":"demo","n":3}',encoding="utf-8")
+        plan.write_text(json.dumps(dict(tables=[dict(file="final.csv",key=["id"],
+            exact_columns=["id","ref","selected","warn"],counts={"/n":{}},
+            match=dict(source="ledger.csv",map=dict(id="source_id",ref="src.page",selected="chosen_id",warn="warn")))])),encoding="utf8")
+        data="id,ref,selected,warn\n01,p1:A2,01,0\n02,p1:A3,01,0\n03,p1:B1,03,1\n"
+        def check(s):
+            (self.root/"final.csv").write_text(s,encoding="utf8")
+            return contract(case,res,plan,self.root/"audit")
+        self.assertEqual(check(data)["artifacts"]["tables"]["final.csv"]["unchecked_columns"],[])
+        for bad in (data.replace("A2","tmp").replace("A3","A2").replace("tmp","A3"),
+                    data.replace("A3,01","A3,02"),data.replace("03,1\n","03,0\n"),
+                    data.replace("id,ref","ref,id")):
+            with self.assertRaises(ValueError):
+                check(bad)
+
+    def test_storage_pairs(self):
+        from encoding_check import experiment
+        result=experiment(3)
+        self.assertEqual((result["rows"],result["protected"]),(42,21))
+        self.assertEqual(result["strict"]["mismatches"],21)
+        self.assertEqual(result["strict"]["protected_errors"],0)
+        self.assertEqual(result["recovery"]["mismatches"],0)
+
+    def test_quarantine_damaged_cell_without_reconstructing_it(self):
+        raw=("rid,table,arm,day,measure,reading,unit\n"
+             "01,T,A,1,load,1.5,mg/L\n02,T,B,1,load,8\ufffd7,mg/L\n"
+             "03,T,C,1,load,0,mg/L\n04,T,D,1,load,4,\ufffdg/L\n")
+        profile=inspect(raw.encode(),"utf8",",")
+        self.assertEqual(profile["columns"][5]["inspect"][0][-1],["replacement_character"])
+        with self.assertRaisesRegex(ValueError,"U\\+FFFD"):
+            self.run_case(raw)
+        self.cfg["quarantine_replacement"]=True
+        rows=self.run_case(raw)
+        self.assertEqual([r["clean_value"] for r in rows],["1.5","","0",""])
+        self.assertEqual([r["state"] for r in rows],["valid","review","valid","review"])
+        self.assertEqual(rows[1]["raw_value"],"8\ufffd7")
+        self.assertEqual((self.root/"audit"/"source.csv").read_bytes(),raw.encode())
+        with self.assertRaisesRegex(ValueError,"identity or context"):
+            self.run_case(raw.replace(",T,B,",",T,B\ufffd,"),out="bad_key")
+        with self.assertRaises(UnicodeDecodeError):
+            inspect(raw.encode()+b"\xff","utf8",",")
+
+    def test_full_portable_delivery(self):
+        project=self.root/"job"
+        src=self.root/"input files"
+        out=self.root/"output"
+        src.mkdir()
+        for name in ("case.json","dictionary.csv","units.csv","table.csv"):
+            shutil.copyfile(HERE/name,src/name)
+        def execute(*cmd,ok=True):
+            r=subprocess.run([sys.executable,"-B","-X","utf8",*map(str,cmd)],cwd=self.root,
+                             capture_output=True,encoding="utf8")
+            self.assertEqual(r.returncode==0,ok,r.stderr)
+            return r
+        execute(HERE.parent/"scripts/pipeline.py","init",src,project)
+        shutil.copyfile(HERE/"adapter.py",project/"rerun.py")
+        execute(project/"rerun.py",src,out)
+        res=json.loads((out/"result.json").read_bytes())
+        self.assertEqual((res["retained"],res["usable"],res["missing_rate"]),(12,5,0.25))
+        meta=json.loads((out/"evidence/run.json").read_bytes())
+        self.assertEqual(meta["validation"]["manual_review"],[])
+        self.assertEqual(meta["validation"]["artifacts"]["tables"]["selected.csv"]["matched"],12)
+        isolated=self.root/"new driver"
+        shutil.copytree(out/"scripts",isolated/"scripts")
+        shutil.copyfile(out/"rerun.py",isolated/"rerun.py")
+        replay=self.root/"again"
+        execute(isolated/"rerun.py",src,replay)
+        def snapshot(root):
+            return {p.relative_to(root):p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        self.assertEqual(snapshot(out),snapshot(replay))
+        original=snapshot(out)
+        execute(isolated/"rerun.py",src,out,ok=False)
+        self.assertEqual(original,snapshot(out))
+        raw=src/"table.csv"
+        raw.write_bytes(raw.read_bytes().replace(b"1.25",b"1.75"))
+        execute(isolated/"rerun.py",src,self.root/"changed")
+        changed=read(self.root/"changed"/"selected.csv")
+        self.assertEqual(next(r["reading"] for r in changed if r["id"]=="03"),"1.75")
+        u=src/"units.csv"
+        u.write_bytes(u.read_bytes()+b"load,mg/L,mg/L,10,0,,10\n")
+        execute(isolated/"rerun.py",src,self.root/"ambiguous",ok=False)
+        self.assertFalse(any((self.root/"ambiguous").iterdir()))
 
 
 if __name__=="__main__":

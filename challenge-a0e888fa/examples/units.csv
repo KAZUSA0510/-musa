@@ -1,0 +1,5 @@
+metric,from_unit,to_unit,factor,min,max,warn_max
+load,mg/L,mg/L,1,0,,10
+load,μg/L,mg/L,0.001,0,,10
+share,%,%,1,0,100,
+share,fraction,%,100,0,100,

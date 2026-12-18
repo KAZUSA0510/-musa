@@ -1,0 +1,18 @@
+{
+  "case_id": "synthetic-demo-01",
+  "task": "Synthetic aggregate transcription only. Use table.csv with dictionary.csv and units.csv. Write one row per selected metric to selected.csv, preserve all source cells in audit.csv, and deliver field-level QC, limitations and a portable rerun. Report the selected cell count and number of usable values. Never impute.",
+  "output_contract": {
+    "required_fields": ["case_id", "status", "files", "retained", "usable", "missing_rate", "evidence", "uncertainty"],
+    "required_files": ["selected.csv", "audit.csv", "quality.md", "rerun.py"],
+    "properties": {
+      "case_id": {"type":"string"},
+      "status": {"enum":["processed","review"]},
+      "retained": {"type":"integer","minimum":0},
+      "usable": {"type":"integer","minimum":0},
+      "missing_rate": {"type":["number","null"],"minimum":0,"maximum":1},
+      "files": {"type":"array","items":{"type":"string"},"uniqueItems":true,"minItems":4},
+      "evidence": {"type":"array","items":{"type":"string"},"minItems":1},
+      "uncertainty": {"type":"array","items":{"type":"string"}}
+    }
+  }
+}

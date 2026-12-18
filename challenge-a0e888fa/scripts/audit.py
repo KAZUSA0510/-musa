@@ -12,11 +12,12 @@ import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from rules import absent_key, classify, evaluate, norm, require, validate, value_signature
+from rules import absent_key, classify, evaluate, norm, require, unit_map, validate, value_signature
 
-VERSION = "2.0.1"
+VERSION = "3.0.0"
 SCRIPTS = ["audit.py", "rules.py", "verify.py", "delivery.py"]
 BASE = Path(__file__).resolve().parent
+ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def digest(data):
@@ -24,7 +25,7 @@ def digest(data):
 
 
 def js(obj):
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return ENCODER.encode(obj)
 
 
 def save(path, obj):
@@ -43,9 +44,11 @@ def load(s):
     return json.loads(s, object_pairs_hook=unique, parse_int=str, parse_float=str, parse_constant=invalid)
 
 
-def table(b, encoding="utf-8-sig", delim=None):
+def table(b, encoding="utf-8-sig", delim=None, *, allow_replacement=False):
     text = b.decode(encoding, "strict")
-    require("\0" not in text and "\ufffd" not in text, "NUL/replacement character; check source encoding")
+    require("\0" not in text, "NUL in decoded text; verify encoding and data type")
+    require(allow_replacement or "\ufffd" not in text,
+            "U+FFFD in source; inspect first. Use quarantine_replacement only for damaged values/units, never for broken keys.")
     if not delim:
         try:
             delim = csv.Sniffer().sniff(text[:32768], delimiters=",\t;|").delimiter
@@ -55,6 +58,7 @@ def table(b, encoding="utf-8-sig", delim=None):
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=delim, strict=True)
     names = next(reader, [])
     require(names and all(f.strip() for f in names) and len(names) == len(set(names)), "blank or duplicate header")
+    require(not any("\ufffd" in k for k in names),"damaged header, verify original columns")
     records = []
     for i, row in enumerate(reader, 1):
         require(len(row) == len(names), f"record {i}, ends line {reader.line_num}: expected {len(names)} columns, got {len(row)}")
@@ -66,6 +70,8 @@ def table(b, encoding="utf-8-sig", delim=None):
 def signals(raw):
     """Flag lexical evidence without deciding what a token means."""
     result=[]
+    if "\ufffd" in raw:
+        result.append("replacement_character")
     if raw and raw!=raw.strip():
         result.append("outer_space")
     if any(unicodedata.category(ch)=="Cf" for ch in raw):
@@ -82,7 +88,7 @@ def signals(raw):
 
 
 def inspect(b, enc, delim, inventory=None):
-    cols, records, sep = table(b, enc, delim)
+    cols, records, sep = table(b, enc, delim,allow_replacement=True)
     items=[]
     def profile(col):
         count = Counter(r[col] for r in records)
@@ -120,21 +126,32 @@ def write_csv(path, rows, columns=None):
 
 def build(data, c):
     groups, ledger = defaultdict(list), []
+    units={name:unit_map(m) for name,m in c["metrics"].items()}
+    if c.get("quarantine_replacement"):
+        allowed={cell[k] for cell in c["cells"] for k in ("value","unit_col") if k in cell}
+        protected=set(c["key"])|{c.get("id"),c.get("priority",{}).get("field")}|{v.get("metric_col") for v in c["cells"]}
+        allowed-=protected
+        for i,row in enumerate(data,1):
+            for key,token in row.items():
+                if "\ufffd" in token:
+                    require(key in allowed, f"damaged identity or context at record {i}, {key}; check original")
     for i, row in enumerate(data, 1):
         rawkey = {k:row[k] for k in c["key"]}
         key = {k:norm(v,k,c) for k,v in rawkey.items()}
+        incomplete=any(absent_key(v,k,c) for k,v in rawkey.items())
+        original_key,canonical_key=js(rawkey),js(key)
         for cell in c["cells"]:
             field = cell["value"]
             rawmetric = row[cell["metric_col"]] if "metric_col" in cell else cell["metric"]
             unit = row[cell["unit_col"]] if "unit_col" in cell else cell["unit"]
             metric = norm(rawmetric, "@metric", c)
             m = c["metrics"].get(metric)
-            invalid_key = any(absent_key(v,k,c) for k,v in rawkey.items()) or absent_key(rawmetric,"@metric",c)
+            invalid_key = incomplete or absent_key(rawmetric,"@metric",c)
             r = dict(ref=f"r{i}:{field}", record=i, source_id=row[c["id"]] if "id" in c else str(i),
-                     field=field, raw_key=js(rawkey), key=js(key), raw_metric=rawmetric, metric=metric,
+                     field=field, raw_key=original_key, key=canonical_key, raw_metric=rawmetric, metric=metric,
                      raw_value=row[field], raw_unit=unit, priority=row[c["priority"]["field"]] if "priority" in c else "",
                      basis=(m or {}).get("basis", c["basis"]))
-            r.update(evaluate(row[field],unit,m,c))
+            r.update(evaluate(row[field],unit,m,c,_units=units.get(metric)))
             if rawkey != key or rawmetric != metric:
                 r["actions"].append("normalize_key")
             if invalid_key:
@@ -168,13 +185,14 @@ def build(data, c):
             disposition = "hold" if not winner else ("keep" if winner is r else "superseded")
             usable = disposition == "keep" and r["state"] == "valid"
             r.update(group=group, group_size=len(members), mode=mode, selected=selected, decision=decision,
+                     chosen_id=winner["source_id"] if winner else "", warn=int(any(k.startswith("warn_") for k in r["flags"])),
                      disposition=disposition, usable=int(usable), clean_value=r["candidate"] if usable else "")
             if disposition == "keep":
                 clean.append({**{"key."+k:v for k,v in json.loads(r["key"]).items()},
                               "metric":r["metric"], "value":r["clean_value"], "unit":r["target_unit"],
                               "comparator":r["comparator"],"bound":r["bound"],"bound_unit":r["bound_unit"],
                               "state":r["state"], "reason":r["reason"], "flags":r["flags"],
-                              "usable":r["usable"], "group":group, "ref":r["ref"], "source_id":r["source_id"]})
+                              "usable":r["usable"],"warn":r["warn"], "group":group, "ref":r["ref"], "source_id":r["source_id"]})
     return ledger, clean, duplicates, row_groups
 
 
@@ -246,6 +264,56 @@ def source_columns(data,c):
     return result
 
 
+def impact(rows):
+    """Same denominator and definitions on the source and the selected population."""
+    metrics=defaultdict(list)
+    for r in rows:
+        metrics[r["metric"]].append(r)
+    def count(group):
+        flags=Counter(k for r in group for k in r["flags"])
+        stages=Counter(k for r in group for k in r["actions"])
+        states=Counter(r["state"] for r in group)
+        sizes=Counter(r["group"] for r in group)
+        repeated={k for k,n in sizes.items() if n>1}
+        clashes={r["group"] for r in group if r["mode"]=="conflict" and r["group"] in repeated}
+        warnings=sum(any(k.startswith("warn_") for k in r["flags"]) for r in group)
+        return dict(n=len(group), physical_blank=sum(not r["raw_value"].strip() for r in group),
+            missing=states["missing"],invalid=states["invalid"],censored=states["censored"],
+            review=states["review"],hard=sum(r["reason"]=="hard_qc" for r in group),warn=warnings,
+            valid=states["valid"],no_point=len(group)-states["valid"],
+            groups=len(repeated),members=sum(sizes[k] for k in repeated),extra=sum(sizes[k]-1 for k in repeated),
+            conflicts=len(clashes),missing_key=flags["incomplete_key"],
+            measured=stages["convert"],limits=stages["convert_bound"],
+            label_only=stages["unit_label_only"],unknown_unit=flags["unknown_unit"]+flags["absent_unit"]+flags["damaged_unit"]+
+                sum(r["reason"] in ("unit_disagreement","unapproved_suffix") for r in group))
+    return {name:{"input":count(members),"kept":count([r for r in members if r["disposition"]=="keep"])}
+            for name,members in metrics.items()}
+
+
+def quote(s):
+    return str(s).replace("|", "&#124;").replace("\n"," ").replace("\r"," ")
+
+
+def impact_table(by_metric):
+    lines=["## 指标处理前后对照","",
+           "分母为该指标在当前阶段的值格数。有效指通过值质控，原表有效格可能因冲突或缺键搁置。保留后的有效格才可用。无点值包括缺失、无效、删失和待判。预警可与其他状态重叠。重复组、组内格及冗余格分别计算，整行选优时另按行键核对。换算也包括换算后才判越界的格。","",
+           "|指标|阶段|格数|缺失率|无效|删失|待判|无点值|预警|有效率|",
+           "|---|---|"+"---:|"*8]
+    operations=["","|指标|阶段|重复组|组内格|冗余格|冲突组|值换算|界限换算|单位疑点|",
+                "|---|---|"+"---:|"*7]
+    def rate(n,d):
+        return f"{n}/{d} ({n/d:.2%})" if d else "无分母"
+    for k,both in by_metric.items():
+        for phase,label in (("input","原表"),("kept","保留")):
+            v=both[phase]
+            row=[quote(k),label,v["n"],rate(v["missing"],v["n"]),v["invalid"],v["censored"],v["review"],
+                 v["no_point"],v["warn"],rate(v["valid"],v["n"])]
+            lines.append("|"+"|".join(map(str,row))+"|")
+            ops=[quote(k),label,v["groups"],v["members"],v["extra"],v["conflicts"],v["measured"],v["limits"],v["unknown_unit"]]
+            operations.append("|"+"|".join(map(str,ops))+"|")
+    return "\n".join(lines+operations)+"\n"
+
+
 def decision_index(ledger):
     """Index evidence by event. Keep overlapping issue counts separate from row totals."""
     events={}
@@ -292,8 +360,6 @@ def write_wide(path,ledger,c):
 
 
 def report(q, basis):
-    def quote(s):
-        return str(s).replace("|", "&#124;").replace("\n"," ").replace("\r"," ")
     a=q["all_cells"]
     lines = ["# 转录表质量核算", "", "依据为 "+basis, "",
              f"输入 {q['input_records']} 条记录，展开 {a['cells']} 个值单元。保留 {a['clean_rows']} 个值单元，其中可用 {a['usable']} 个，值为空 {a['clean_blank']} 个。待核对清单含 {a['attention']} 个值单元，包含已按规则处理的问题。",
@@ -312,16 +378,8 @@ def report(q, basis):
         g=q["row_selection"]
         lines.extend(["", f"整行选优共保留 {g['kept']} 条原记录，搁置 {g['held']} 条，被替代 {g['superseded']} 条。按行键计重复 {g['duplicates']} 组，冲突 {g['conflicts']} 组，其中已裁定 {g['conflicts']-g['unresolved']} 组，未裁定 {g['unresolved']} 组。上表按指标格分组计入整行决定，差异列见 row_groups.csv。"])
     lines.extend(["","## 保留后的质量与变更","",
-                  f"变化或被排除的值单元共 {q['change_cells']} 个，涉及原记录 {q['change_records']} 条。changes.csv 每格至多一条，多个动作不重复计数。未变值的软告警另见 issues.csv。",
-                  "保留后缺失率只计 missing，分母为保留格。空值还包括删失、无效、待判。界限换算不计入测量值换算。","",
-                  "|指标|保留格|缺失|缺失率|删失|无效|待判|空值合计|可用|界限换算（原格）|",
-                  "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
-    for k,v in q["by_metric"].items():
-        s=v["post_states"]
-        rate=f"{v['clean_missing_rate']:.2%}" if v["clean_rows"] else "无分母"
-        row=[quote(k),v["clean_rows"],v["clean_missing"],rate,s.get("censored",0),s.get("invalid",0),
-             s.get("review",0),v["clean_blank"],v["usable"],v["actions"].get("convert_bound",0)]
-        lines.append("|"+"|".join(map(str,row))+"|")
+                  f"变化或被排除的值单元共 {q['change_cells']} 个，涉及原记录 {q['change_records']} 条。changes.csv 每格至多一条，多个动作不重复计数。未变值的软告警另见 issues.csv。","",
+                  impact_table(q["impact"])])
     lines.extend(["","## 输入列检查","",
                   "按原始记录计数。空白只指空串或全空格。缺失码按指标在上表另计。context 表示该列只保留在源快照中，请核对是否应作为分组键或输出列。",
                   "","|列名|角色|原始不同值|空白数|空白率|空白记录号示例|","|---|---|---:|---:|---:|---|"])
@@ -340,17 +398,18 @@ def report(q, basis):
     return "\n".join(lines)
 
 
-def emit(src, spec, out):
+def emit(src, spec, out, capture=False):
     require(not out.exists(), f"destination exists: {out}. Choose a fresh directory")
     raw, conf = src.read_bytes(), spec.read_bytes()
     c = load(conf.decode("utf-8-sig"))
     enc = c.get("encoding","utf-8-sig")
-    names, data, sep = table(raw,enc,c.get("delimiter"))
+    names, data, sep = table(raw,enc,c.get("delimiter"),allow_replacement=c.get("quarantine_replacement",False))
     validate(c,names)
     ledger, clean, dup, row_groups = build(data,c)
     quality = summary(ledger,len(data))
     quality["source_columns"]=source_columns(data,c)
     quality["decision_index"]=decision_index(ledger)
+    quality["impact"]=impact(ledger)
     if row_groups:
         kept=sum(bool(r["selected_record"]) for r in row_groups)
         held=sum(len(r["records"]) for r in row_groups if not r["selected_record"])
@@ -375,7 +434,7 @@ def emit(src, spec, out):
             write_wide(stage/"wide.csv",ledger,c)
         write_csv(stage/"issues.csv",[r for r in ledger if needs_attention(r)], list(ledger[0]))
         write_csv(stage/"groups.csv",dup,["group","key","metric","mode","members","selected","decision"])
-        write_csv(stage/"clean.csv",clean,["key."+k for k in c["key"]]+["metric","value","unit","comparator","bound","bound_unit","state","reason","flags","usable","group","ref","source_id"])
+        write_csv(stage/"clean.csv",clean,["key."+k for k in c["key"]]+["metric","value","unit","comparator","bound","bound_unit","state","reason","flags","usable","warn","group","ref","source_id"])
         save(stage/"quality.json",quality)
         (stage/"report.md").write_bytes(report(quality,c["basis"]).encode())
         a=quality["all_cells"]
@@ -385,10 +444,14 @@ def emit(src, spec, out):
                                        set(r["flags"]) & {"unknown_unit","absent_unit"} for r in ledger) or not a["usable"] else "processed",
                 steps=["strict_decode","validate_rules","normalize_qc","resolve_keys","reconcile"],
                 sha256={p.name:digest(p.read_bytes()) for p in sorted(stage.iterdir())}))
+        if not capture:
+            del ledger, clean, dup, data, row_groups
         from verify import verify
         verify(stage)
         require(not out.exists(), "output path appeared during run")
         os.rename(stage,out)
+    if capture:
+        return data,ledger,quality
     return a
 
 

@@ -2,14 +2,15 @@
 import re
 import unicodedata as ud
 from datetime import datetime
-from decimal import Decimal as D, Inexact, localcontext
+from decimal import Decimal as D, Inexact, InvalidOperation, localcontext
+from functools import lru_cache
 
 NUM = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
 SUP = str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789")
 SUB = str.maketrans("０１２３４５６７８９＋－−．，％＜＞＝", "0123456789+--.,%<>=")
-BASE = "basis id key cells metrics normalize aliases missing missing_keys resolve priority encoding delimiter selection".split()
+BASE = "basis id key cells metrics normalize aliases missing missing_keys resolve priority encoding delimiter selection quarantine_replacement".split()
 METRIC = ("basis kind unit units min max gt lt warn_min warn_max integer decimal thousands "
-          "missing numeric_missing embedded values formats recode strip_format").split()
+          "missing numeric_missing embedded values formats recode strip_format repair_encoding").split()
 CELL = "value metric metric_col unit unit_col".split()
 FORMAT_MARKS={"U+200B":"\u200b","U+FEFF":"\ufeff","U+2060":"\u2060"}
 
@@ -34,10 +35,17 @@ def usym(s):
 
 
 def decimal(s):
-    s = str(s)
+    return _decimal(str(s))
+
+
+@lru_cache(maxsize=2048)
+def _decimal(s):
     require(NUM.fullmatch(s) and len(s) < 256, f"invalid finite decimal {s!r}")
-    d = D(s)
-    require(abs(d.as_tuple().exponent) <= 1000 and abs(d.adjusted()) <= 1000, "unsafe exponent")
+    try:
+        d = D(s)
+    except InvalidOperation:
+        raise ValueError("unsupported exponent") from None
+    require(d.is_finite() and abs(d.as_tuple().exponent) <= 1000 and abs(d.adjusted()) <= 1000, "unsafe exponent")
     return d
 
 
@@ -62,6 +70,7 @@ def unit_map(m):
 def validate(c, columns):
     check_fields(c, BASE, "rules")
     require(isinstance(c.get("basis"), str) and c["basis"].strip(), "cite the dictionary and work order in basis")
+    require(isinstance(c.get("quarantine_replacement",False),bool),"quarantine_replacement must be boolean")
     key = c["key"]
     require(isinstance(key, list) and len(set(key)) == len(key) and "@metric" not in key, "bad key")
     require(c["cells"] and c["metrics"], "no cells or metric rules")
@@ -124,6 +133,9 @@ def validate(c, columns):
             require(isinstance(marks,bool) or
                     (isinstance(marks,list) and all(isinstance(k,str) and k in FORMAT_MARKS for k in marks)),
                     "strip_format: boolean or a list drawn from U+200B, U+FEFF, U+2060")
+            codecs=m.get("repair_encoding",[])
+            require(isinstance(codecs,list) and all(k in ("latin1","cp1252") for k in codecs),
+                    "repair_encoding must list the documented misdecodings: latin1 or cp1252")
             require(m.get("decimal", ".") in (".", ",") and m.get("thousands") in (None, ".", ",", " ", "'") and m.get("decimal", ".") != m.get("thousands"), f"bad separators for {name}")
             unit_map(m)
             seen = {}
@@ -174,10 +186,16 @@ def absent_key(raw, field, c):
 
 
 def parse_number(s, m):
+    return _parse_number(s,m.get("decimal","."),m.get("thousands"))
+
+
+@lru_cache(maxsize=1024)
+def _parse_number(s,sep,group):
     s = s.translate(SUB).replace("\u00a0", " ").replace("\u202f", " ")
-    s = re.sub(r"\s*[×xX·]\s*10\s*([⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+)$", lambda a: "e"+a[1].translate(SUP), s)
-    s = re.sub(r"\s*[×xX·]\s*10\s*\^\s*([+-]?[0-9]+)$", r"e\1", s)
-    sep, group = m.get("decimal", "."), m.get("thousands")
+    if "10" in s and any(k in s for k in "×xX·"):
+        s = re.sub(r"\s*[×xX·]\s*10\s*([⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+)$", lambda a: "e"+a[1].translate(SUP), s)
+        s = re.sub(r"\s*[×xX·]\s*10\s*\^\s*([+-]?[0-9]+)$", r"e\1", s)
+        s = re.sub(r"\s*[×xX·]\s*10\s*\^\s*\{([+-]?[0-9]+)\}$", r"e\1", s)
     if group and group in s:
         g, dot = re.escape(group), re.escape(sep)
         require(re.fullmatch(rf"[+-]?[0-9]{{1,3}}(?:{g}[0-9]{{3}})+(?:{dot}[0-9]+)?(?:[Ee][+-]?[0-9]+)?", s), "malformed groups")
@@ -214,23 +232,60 @@ def convert(n, a, b):
         return n * a + b
 
 
-def evaluate(raw, unit, m, c):
+def recover_utf8(raw, codecs):
+    """Reverse one explicitly authorized misdecoding, never discard bytes or guess a chain."""
+    if not codecs or raw.isascii():
+        return raw, ""
+    choices={}
+    for codec in codecs:
+        require(codec in ("cp1252","latin1"),"unsupported recovery codec")
+        try:
+            value=raw.encode(codec).decode("utf-8")
+            if (value!=raw and value.encode("utf-8").decode(codec)==raw
+                    and not any(x in value for x in ("\ufffd","\0"))):
+                choices.setdefault(value,codec)
+        except UnicodeError:
+            continue
+    return next(iter(choices.items())) if len(choices)==1 else (raw,"")
+
+
+def evaluate(raw, unit, m, c, *, _units=None):
     """Preserve parser/QC and duplicate decisions on independent axes."""
+    s=raw
     x = dict(state="invalid", reason="", parsed="", effective_unit=unit,
              scale="", offset="", candidate="", target_unit="", bound="", comparator="", bound_unit="",
              flags=[], actions=[])
     def stop(state, reason):
-        x.update(state=state, reason=reason)
+        x.update(state=state, reason=reason, effective_token=s)
         return x
     if m is None:
         return stop("review", "unknown_metric")
     x["target_unit"] = m["unit"]
-    rules = unit_map(m)
+    if "\ufffd" in raw or "\ufffd" in unit:
+        if "\ufffd" in raw:
+            x["flags"].append("damaged_value")
+        if "\ufffd" in unit:
+            x["flags"].append("damaged_unit")
+        x["actions"].append("quarantine")
+        return stop("review","irreversible_text_damage")
+    rules = unit_map(m) if _units is None else _units
     s, u = txt(raw), usym(unit)
     if s != raw:
         x["actions"].append("trim_or_nfc")
     typ = token_type(s, m, c)
     kind = m.get("kind", "number")
+    if kind=="number" and m.get("repair_encoding"):
+        if not typ:
+            repaired,codec=recover_utf8(raw,m["repair_encoding"])
+            if codec:
+                s=txt(repaired)
+                x["actions"].append("decode_value_"+codec)
+                typ=token_type(s,m,c)
+        if u not in rules:
+            repaired,codec=recover_utf8(unit,m["repair_encoding"])
+            if codec and usym(repaired) in rules:
+                u=usym(repaired)
+                x["actions"].append("decode_unit_"+codec)
     if kind=="number" and m.get("strip_format",False):
         marks=m["strip_format"]
         invisible = dict.fromkeys(ord(FORMAT_MARKS[k]) for k in (FORMAT_MARKS if marks is True else marks))
@@ -238,7 +293,7 @@ def evaluate(raw, unit, m, c):
         if (clean_s,clean_u)!=(s,u):
             x["actions"].append("strip_format")
             s,u = clean_s, clean_u
-        typ = typ or token_type(s, m, c)
+            typ = typ or token_type(s, m, c)
     if not typ and kind == "number" and m.get("embedded", False):
         for suffix in sorted((a for a in rules if a), key=lambda v:(-len(v),v)):
             if usym(s).endswith(suffix):
@@ -340,6 +395,20 @@ def value_signature(r,c):
     if r["state"]=="censored" and r["bound"]:
         op={"<=":"≤",">=":"≥"}.get(r["comparator"],r["comparator"])
         return ("censored",op,D(r["bound"]),r["bound_unit"])
+    if r["state"]=="missing" and m and not ({"unknown_unit","absent_unit"} & set(r["flags"])):
+        # Only lexical variants of the same marker are interchangeable.
+        # Distinct missing codes, even if given the same broad label, stay distinct.
+        s=txt(r.get("effective_token",r["raw_value"]))
+        if m.get("kind","number")=="number":
+            s=s.translate(SUB)
+            if m.get("numeric_missing"):
+                try:
+                    number=parse_number(s,m)
+                    if any(number==decimal(k) for k in m["numeric_missing"]):
+                        s=number
+                except ValueError:
+                    pass
+        return ("missing",r["reason"],s,r["effective_unit"])
     return (r["state"], r["reason"], r["raw_value"], r["raw_unit"])
 
 
