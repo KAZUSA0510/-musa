@@ -55,7 +55,15 @@ def inspect_pdf(f,folder):
         pages=readpages(f)
         n=int(re.search(r'Pages:\s+(\d+)',cmd(['pdfinfo',f])).group(1))
         cmd(['pdftoppm','-scale-to','1440','-png',f,folder/'page'],160)
-        return [dict(text=pages[i] if i<len(pages) else '',fonts='see pdffonts',visual_check='manual') for i in range(n)]
+        rows=[dict(text=pages[i] if i<len(pages) else '',fonts='see pdffonts',visual_check='manual') for i in range(n)]
+        try:
+            boxes=parse(cmd(['pdftotext','-bbox',f,'-'],90))
+            for r,page in zip(rows,boxes.findall('.//{*}page')):
+                r['size_pt']=[float(page.get(k)) for k in ('width','height')]
+                r['words']=[[float(w.get(k)) for k in ('xMin','yMin','xMax','yMax')]+[w.text or ''] for w in page.findall('.//{*}word')]
+        except Exception as e:
+            for r in rows:r['coordinate_error']=str(e)
+        return rows
     out=[]
     with pdf.open(f) as doc:
         for i,p in enumerate(doc,1):
@@ -68,8 +76,37 @@ def inspect_pdf(f,folder):
                      min_pt=round(min((s['size'] for s in spans),default=0),1),
                      images=[list(img['bbox']) for img in p.get_image_info()],
                      edges=[s['text'][:60] for s in spans if not (p.rect+(-2,-2,2,2)).contains(pdf.Rect(s['bbox']))])
+            rec['words']=[w[:5] for w in p.get_text('words')]
             out.append(rec)
     return out
+
+def check_pdf_cells(tree,preview,issues):
+    """Measure cell contents in the real PDF using the actual slide grid in points."""
+    from checks import clean
+    tables=[]
+    for frame in tree.findall('p:cSld/p:spTree/p:graphicFrame',NS):
+        table=frame.find('.//a:tbl',NS)
+        if table is None:continue
+        oid=frame.find('p:nvGraphicFramePr/p:cNvPr',NS).get('id')
+        boxes=rect(frame)
+        if not boxes or 'words' not in preview or any(k.get('gridSpan') or k.get('rowSpan') for k in table.iter(q('a:tc'))):
+            issues.append('manually verify merged or unmeasured table '+oid);continue
+        x0,y,w,h=[v/12700 for v in boxes]
+        grid=[int(col.get('w'))/12700 for col in table.findall('a:tblGrid/a:gridCol',NS)]
+        for ri,row in enumerate(table.findall('a:tr',NS),1):
+            height=int(row.get('h'))/12700
+            x=x0
+            cells=row.findall('a:tc',NS)
+            if len(cells)!=len(grid):issues.append('malformed table '+oid)
+            for ci,(cell,width) in enumerate(zip(cells,grid),1):
+                want=text(cell)
+                got=' '.join(word for l,t,r,b,word in preview['words'] if x<=(l+r)/2<x+width and y<=(t+b)/2<y+height)
+                same=clean(want)==clean(got)
+                tables.append(dict(id=oid,row=ri,col=ci,expected=want,observed=got,match=same))
+                if not same:issues.append(f'PDF table {oid} R{ri}C{ci} expected {want!r}, extracted {got!r}')
+                x+=width
+            y+=height
+    return tables
 
 def audit(ppt,plan,doc,report):
     from evidence import assess,source_pages,exact_phrase
@@ -77,6 +114,10 @@ def audit(ppt,plan,doc,report):
     report.update(pptx_sha256=sha(ppt.read_bytes()),template_sha256=sha(template.read_bytes()),
                   pages=[],source_files={},flags=[],masters=info['masters'],n=len(info['slides']))
     flags=report['flags']
+    from verify import verify
+    structural=verify(package_data,plan,info)
+    report['package']=structural
+    flags.extend(structural['flags'])
     for f,b in orig.items():
         if f.startswith(('ppt/slideMasters/','ppt/slideLayouts/','ppt/theme/')) and package_data.get(f)!=b: flags.append('changed template part '+f)
     if info['size_emu']!=inventory(orig)['size_emu']: flags.append('canvas size changed')
@@ -87,6 +128,7 @@ def audit(ppt,plan,doc,report):
     checks=defaultdict(set); cache={}
     numeric=assess(plan,info['slides'],cache)
     report['evidence_check']=numeric
+    flags.extend(numeric['flags'])
     match={}
     layoutfile=ppt.with_suffix('.layout.json')
     layouts=load(layoutfile) if layoutfile.exists() else {}
@@ -100,6 +142,7 @@ def audit(ppt,plan,doc,report):
             if norm(name) not in norm(actual): flags.append('font fallback '+name+' => '+actual)
     for i,(s,p) in enumerate(zip(info['slides'],plan['pages']),1):
         issues=list(numeric['pages'][i-1]['flags']);rel=s['links'];layout=next((f for f in rel.values() if '/slideLayouts/' in f),None)
+        if i<=len(structural['pages']):issues.extend(structural['pages'][i-1]['flags'])
         if s.get('hidden'):issues.append('hidden slide')
         rec=dict(page=i,layout=layout,flags=issues,claim=p.get('claim'),evidence=[],uncertainty=p.get('uncertainty'))
         report['pages'].append(rec)
@@ -129,7 +172,8 @@ def audit(ppt,plan,doc,report):
                 record['quote_check']='unknown';issues.append('source read '+str(ex))
         preview=doc[i-1] if doc is not None and i<=len(doc) else None
         if preview:
-            rec['export']={k:v for k,v in preview.items() if k!='text'}
+            rec['export']={k:v for k,v in preview.items() if k not in ('text','words')}
+            rec['export']['cells']=check_pdf_cells(parse(package_data[s['path']]),preview,issues)
             if preview.get('edges'): issues.append('text outside PDF')
             if '\ufffd' in preview['text']: issues.append('replacement glyph')
             if 'size_pt' in preview and any(abs(b/12700-a)>1.5 for a,b in zip(preview['size_pt'],info['size_emu'])): issues.append('PDF size')
@@ -179,7 +223,9 @@ def run(args):
                 pic.replace(dst)
                 report['preview_files'].append({'file':str(dst.relative_to(ppt.parent)),'sha256':sha(dst.read_bytes())})
         if f.stat().st_mtime+1<ppt.stat().st_mtime:report['stale_pdf_possible']=True
-        if shutil.which('pdffonts'):report['pdffonts']=cmd(['pdffonts',f])
+        if shutil.which('pdffonts'):
+            try:report['pdffonts']=cmd(['pdffonts',f])
+            except Exception as err:report['font_error']=str(err)
     except Exception as e: report['render_error']=repr(e);doc=None
     try: audit(ppt,load(args.plan or ppt.with_suffix('.evidence.json')),doc,report)
     except Exception as e:report['audit_error']=repr(e);raise

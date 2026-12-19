@@ -4,6 +4,7 @@ from deck import load,save,build,inventory,package,sha
 from edit import edit
 from evidence import prepare
 from review import run as review
+from verify import verify
 import argparse,sys,time,datetime,platform
 
 def digest(path):return sha(Path(path).read_bytes())
@@ -41,6 +42,7 @@ def main():
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('plan',type=Path);cli.add_argument('deck',type=Path)
     cli.add_argument('--build-only',action='store_true',help='stop before rendering')
+    cli.add_argument('--strict',action='store_true',help='stop before build on evidence warnings and return 3 for pending reviews')
     cli.add_argument('--pdf',type=Path,help='audit an already built deck against this independently exported PDF')
     args=cli.parse_args()
     out=args.deck.resolve()
@@ -70,18 +72,37 @@ def main():
             plan=load(ev)
             check=load(ev.with_suffix('.check.json'))
             stage('evidence',flags=check['flags'],flagged_pages=[p['page'] for p in check['pages'] if p['flags']])
+            for row in check['outline']['sequence']:
+                print(row['page'],row['seconds'],'s',row['title'] or row['claim'],row['hints'])
+            if args.strict and (check['flags'] or any(p['flags'] for p in check['pages'])):
+                print('Stopped before build. Inspect flags in',ev.with_suffix('.check.json'))
+                raise SystemExit(3)
             log['evidence_sha256']=digest(ev)
             if plan.get('edits'):
                 edit(plan,out)
             else:
                 layout=build(plan,out);save(out.with_suffix('.layout.json'),layout)
+                for row in layout['pages']:
+                    if row['hints']:print('layout hints',row['page'],row['hints'])
             log['pptx_sha256']=digest(out)
             stage('saved editable deck')
+            data=package(out)
+            integrity=verify(data,plan)
+            from evidence import assess
+            if not integrity['flags']:
+                measured=assess(plan,inventory(data)['slides'])
+                for row,test in zip(integrity['pages'],measured['pages']):
+                    row['flags'].extend(test['flags'])
+            save(out.with_suffix('.verify.json'),integrity)
+            alerts=integrity['flags']+[f"p{r['page']} {v}" for r in integrity['pages'] for v in r['flags']]
+            if alerts:print('verify:',alerts)
+            stage('read back',flags=alerts)
             delta=page_diff(plan,out,out.stem)
             save(out.with_suffix('.changes.json'),delta)
             log['mapping_warnings']=delta['warnings']
             stage('changes',warnings=delta['warnings'])
             if delta['warnings']:print('mapping:',delta['warnings'])
+            if args.strict and (alerts or delta['warnings']):raise SystemExit(3)
         if args.build_only:
             stage('awaiting export');return
         try:review(argparse.Namespace(deck=out,pdf=args.pdf,plan=ev))
@@ -95,6 +116,10 @@ def main():
                     log['pdf_sha256']=report.get('pdf_sha256')
                     stage('render audit',report=report_path.name,flags=report.get('flags'),
                           flagged_pages=[p['page'] for p in report.get('pages',[]) if p['flags']])
+        if args.strict and log['status']!='automated_checks_passed':raise SystemExit(3)
+    except SystemExit as ex:
+        log['status']='review' if ex.code==3 else 'partial'
+        stage('stopped',reason=repr(ex));raise
     except BaseException as ex:
         log['status']='partial';stage('stopped',reason=repr(ex));raise
 if __name__=='__main__':main()

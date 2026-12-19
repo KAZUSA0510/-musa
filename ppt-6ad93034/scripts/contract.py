@@ -17,7 +17,32 @@ def required(spec):
     if isinstance(spec,list):return [s if isinstance(s,str) else (s.get('name') or s.get('key') or s.get('field')) for s in spec if isinstance(s,(str,dict))]
     return []
 def read(p):return json.loads(p.read_text(encoding='utf-8-sig'))
+def field_schema(spec):
+    """Handle a list of field names or field descriptors without treating prose as a schema."""
+    if isinstance(spec,dict):
+        if 'properties' in spec:return spec
+        fields=spec.get('fields',spec.get('keys'))
+        if fields is None:
+            fields=next((spec[k] for k in ('required','required_fields','required_keys')
+                         if isinstance(spec.get(k),(dict,list))),None)
+    else:fields=spec
+    if isinstance(fields,dict):
+        fields=[dict(v if isinstance(v,dict) else {},name=k) for k,v in fields.items()]
+    if not isinstance(fields,list):return spec
+    props={};mandatory=[]
+    for entry in fields:
+        desc={'name':entry} if isinstance(entry,str) else entry
+        if not isinstance(desc,dict):continue
+        name=desc.get('name') or desc.get('key') or desc.get('field')
+        if not isinstance(name,str) or not name:continue
+        props[name]=desc
+        if desc.get('required') is not False and not desc.get('optional'):mandatory.append(name)
+    if isinstance(spec,dict) and any(isinstance(spec.get(k),(list,dict)) for k in ('required','required_fields','required_keys')):
+        mandatory=required(spec)
+    return dict(type='object',properties=props,required=mandatory)
+
 def check(obj,spec,key,errors):
+    spec=field_schema(spec)
     if not isinstance(spec,dict):return
     types={'array':list,'object':dict,'integer':int,'number':(int,float),'boolean':bool,'string':str,'null':type(None)}
     t=spec.get('type')
@@ -25,7 +50,7 @@ def check(obj,spec,key,errors):
         errors.append(key+' expected '+t);return
     if 'enum' in spec and obj not in spec['enum']:errors.append(key+' outside enum')
     if isinstance(obj,dict):
-        for k in required(spec) if any(k in spec for k in ('required','required_fields','required_keys')) else []:
+        for k in required(spec) if any(isinstance(spec.get(k),(list,dict)) for k in ('required','required_fields','required_keys')) else []:
             if k and k not in obj:errors.append(key+' missing '+k)
         for k,v in obj.items():check(v,spec.get('properties',{}).get(k),key+'.'+k,errors)
     if isinstance(obj,list):

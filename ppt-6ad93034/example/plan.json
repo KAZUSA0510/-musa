@@ -49,7 +49,8 @@
         {
           "idx": 0,
           "role": "title",
-          "text": "The new run took {{saving}} s less"
+          "text": "The new run took {{saving}} s less on this input",
+          "pt": 30
         },
         {
           "idx": 1,
@@ -108,7 +109,14 @@
         }
       ],
       "uncertainty": "One pair, no estimate of variance.",
-      "role": "result and limit"
+      "role": "result and limit",
+      "comparison": {
+        "left": "prior",
+        "relation": ">",
+        "right": "current",
+        "difference": "saving"
+      },
+      "claim_type": "descriptive"
     }
   ],
   "bindings": {
@@ -116,13 +124,23 @@
       "source": "source.txt",
       "locator": "Table 1",
       "quote": "Old 30 s. New 24 s.",
-      "value": "30"
+      "value": "30",
+      "group": "Old",
+      "header": "Time (s)",
+      "unit": "s",
+      "metric": "Time",
+      "condition": "same input"
     },
     "current": {
       "source": "source.txt",
       "locator": "Table 1",
       "quote": "Old 30 s. New 24 s.",
-      "value": "24"
+      "value": "24",
+      "group": "New",
+      "header": "Time (s)",
+      "unit": "s",
+      "metric": "Time",
+      "condition": "same input"
     },
     "saving": {
       "op": "-",

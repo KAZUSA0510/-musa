@@ -230,6 +230,13 @@ def graft(item,d,ct,sr,f,tr,i,name,ph,b):
     return dict(mode='native',source=take,source_part=srcslide,dependencies=copied)
 
 
+def speaker_notes(plan,page):
+    cue=page.get('notes','')
+    if plan.get('notes_sources',True):
+        cue+='\n\n'+'\n'.join(Path(a['source']).name+(' p.'+str(a['page']) if a.get('page') else '')+' '+str(a['locator']) for a in page.get('evidence',[]))
+    if page.get('uncertainty'):cue+='\n'+str(page['uncertainty'])
+    return cue
+
 def build(plan,out):
     src=Path(plan['template'])
     if out.resolve() in [Path(plan[k]).resolve() for k in ('template','start') if plan.get(k)]:
@@ -280,7 +287,7 @@ def build(plan,out):
         add(ids,'p:sldId',id=255+j,**{q('r:id'):link(rel,P,f,'slide')})
         s,tr=tree('sld');sr=root('rel:Relationships')
         link(sr,f,layout['path'],'slideLayout');link(sr,f,nf,'notesSlide')
-        rec={'page':j,'layout':layout['path'],'master':layout['master'],'items':[],'flags':[]}
+        rec={'page':j,'layout':layout['path'],'master':layout['master'],'items':[],'flags':[],'hints':[]}
         report['pages'].append(rec); seen=set()
         for i,raw in enumerate(page['items'],2):
             name=raw['role']; it={**plan.get('styles',{}).get(name,{}),**raw}
@@ -291,6 +298,10 @@ def build(plan,out):
             ph=slot['ph'] if slot else None
             region=it.get('box') or (slot and slot['box'])
             if not region or len(region)!=4: raise ValueError(f'page {j} {name}: specify box in %')
+            if slot and slot.get('type') in ('title','ctrTitle','subTitle','sldNum') and 'box' not in it:
+                left=region[0];right=100-left-region[2]
+                if (slot['type']=='sldNum' and right>20) or (slot['type']!='sldNum' and region[2]>=55 and abs(left-right)>18):
+                    rec['hints'].append(f'{name} inherited margins L={left:.1f}% R={right:.1f}%, inspect layout aspect ratio or intentional asymmetry')
             b=[round(x*y/100) for x,y in zip(region,size*2)]
             if min(b[2:])<=0 or min(b[:2])<0 or any(b[k]+b[k+2]>size[k]+500 for k in (0,1)): raise ValueError(f'page {j} out of bounds {region}')
             meta=dict(id=i,role=name,idx=idx,box=region,pt=it.get('pt','inherit'),mode='override' if 'box' in it else 'inherit')
@@ -323,10 +334,7 @@ def build(plan,out):
         n,nt=tree('notes'); nr=root('rel:Relationships')
         link(nr,nf,nm,'notesMaster');link(nr,nf,f,'slide')
         shape(nt,2,'Slide Image',dict(type='sldImg'),None,None,{})
-        cue=page['notes']
-        if plan.get('notes_sources',True):
-            cue+='\n\n'+'\n'.join(Path(a['source']).name+(' p.'+str(a['page']) if a.get('page') else '')+' '+str(a['locator']) for a in page['evidence'])
-        if page.get('uncertainty'): cue+='\n'+str(page['uncertainty'])
+        cue=speaker_notes(plan,page)
         shape(nt,3,'Speaker Notes',dict(type='body',idx='1'),None,cue,{})
         d[nf]=xml(n);d[rp(nf)]=xml(nr);content(nf,'notesSlide')
     d[P]=xml(pres);d[rp(P)]=xml(rel)
