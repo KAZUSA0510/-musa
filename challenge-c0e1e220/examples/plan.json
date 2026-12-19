@@ -1,0 +1,41 @@
+{
+  "case_id": "balance-demo",
+  "source": {
+    "file": "demo.csv"
+  },
+  "dictionary": "Synthetic weighings. ID identifies one object. -999 is missing. mg × 0.001 = g.",
+  "key": [
+    "id"
+  ],
+  "deduplicate": "key",
+  "numeric": {
+    "mass": {
+      "unit": "g",
+      "unit_field": "unit",
+      "factors": {
+        "g": 1,
+        "mg": 0.001
+      },
+      "min": 0,
+      "sentinels": [
+        -999
+      ]
+    }
+  },
+  "jobs": [
+    {
+      "id": "mass",
+      "question": "两批物体的平均质量相差多少？",
+      "kind": "groups",
+      "group": "arm",
+      "levels": [
+        "A",
+        "B"
+      ],
+      "y": "mass",
+      "method": "welch",
+      "independence": "每个 ID 一件独立物体，重复录入只保留首条。",
+      "justification": "目标为 A 减 B 的均值差，不假定方差相等。小样本与极端值下只作探索，另查秩差和删除标记值后的敏感性。"
+    }
+  ]
+}
