@@ -1,0 +1,154 @@
+{
+  "case_id": "demo",
+  "template": "template.pptx",
+  "expected_count": 2,
+  "seconds": 60,
+  "audience": "Methods group",
+  "styles": {
+    "body": {
+      "pt": 20
+    },
+    "folio": {
+      "pt": 12,
+      "align": "r"
+    }
+  },
+  "pages": [
+    {
+      "layout": 1,
+      "seconds": 15,
+      "claim": "A paired timing exercise",
+      "items": [
+        {
+          "idx": 0,
+          "role": "cover",
+          "text": "A paired timing exercise"
+        },
+        {
+          "idx": 1,
+          "role": "subtitle",
+          "text": "One input, two runs"
+        }
+      ],
+      "notes": "What can one pair tell us about runtime? We kept the input fixed and measured elapsed wall time for both runs.",
+      "evidence": [
+        {
+          "source": "source.txt",
+          "locator": "Methods",
+          "quote": "One paired run on the same input."
+        }
+      ],
+      "uncertainty": "Illustrative data only.",
+      "role": "question"
+    },
+    {
+      "layout": 4,
+      "seconds": 45,
+      "claim": "The new run took {{saving}} s less on this input",
+      "items": [
+        {
+          "idx": 0,
+          "role": "title",
+          "text": "The new run took {{saving}} s less on this input",
+          "pt": 30
+        },
+        {
+          "idx": 1,
+          "role": "data",
+          "box": [
+            6,
+            34,
+            41,
+            29
+          ],
+          "table": [
+            [
+              "Table 1",
+              "Time (s)"
+            ],
+            [
+              "Old",
+              "{{prior}}"
+            ],
+            [
+              "New",
+              "{{current}}"
+            ]
+          ],
+          "pt": 16
+        },
+        {
+          "idx": 2,
+          "role": "body",
+          "text": "Both runs used the same input.\nOne pair cannot establish repeatability.",
+          "box": [
+            53,
+            34,
+            42,
+            43
+          ],
+          "anchor": "t"
+        },
+        {
+          "role": "folio",
+          "idx": 12
+        }
+      ],
+      "notes": "Read Table 1 from top to bottom. The first run took {{prior}} seconds. The new run took {{current}} seconds on the same input, a difference of {{saving}} seconds. Neither run was repeated. We cannot tell whether the gap exceeds run-to-run variation. To answer that, we would need repeated paired measurements under the same conditions.",
+      "evidence": [
+        {
+          "source": "source.txt",
+          "locator": "Table 1",
+          "quote": "Table 1. Old 30 s. New 24 s.",
+          "calculation": "{{prior}} s − {{current}} s = {{saving}} s"
+        },
+        {
+          "source": "source.txt",
+          "locator": "Limitations",
+          "quote": "A single pair cannot establish repeatability."
+        }
+      ],
+      "uncertainty": "One pair, no estimate of variance.",
+      "role": "result and limit",
+      "comparison": {
+        "left": "prior",
+        "relation": ">",
+        "right": "current",
+        "difference": "saving"
+      },
+      "claim_type": "descriptive"
+    }
+  ],
+  "bindings": {
+    "prior": {
+      "source": "source.txt",
+      "locator": "Table 1",
+      "quote": "Old 30 s. New 24 s.",
+      "value": "30",
+      "group": "Old",
+      "header": "Time (s)",
+      "unit": "s",
+      "metric": "Time",
+      "condition": "same input"
+    },
+    "current": {
+      "source": "source.txt",
+      "locator": "Table 1",
+      "quote": "Old 30 s. New 24 s.",
+      "value": "24",
+      "group": "New",
+      "header": "Time (s)",
+      "unit": "s",
+      "metric": "Time",
+      "condition": "same input"
+    },
+    "saving": {
+      "op": "-",
+      "args": [
+        "prior",
+        "current"
+      ],
+      "unit": "s"
+    }
+  }
+}
