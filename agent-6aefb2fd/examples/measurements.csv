@@ -1,0 +1,12 @@
+read_id,station,depth_mm
+001,NA,1
+002,NA,2
+003,NA,3
+004,NA,10
+005,NA,NA
+006,B,0
+007,B,3
+008,B,6
+008,B,6
+009,B,5
+010,B,bad
